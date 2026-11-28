@@ -55,11 +55,14 @@ def environment(tmp_path, monkeypatch):
         pid=10,
         focused=55,
         notifications=[],
+        gui_queries=[],
+        gui_unavailable=False,
+        focus_id=55,
     )
     context.properties = {}
     control = NativeList()
     window = SimpleNamespace(
-        getFocusId=lambda: 55,
+        getFocusId=lambda: context.focus_id,
         getControl=lambda number: control,
         setFocusId=lambda number: setattr(context, "focused", number),
         getProperty=lambda key: context.properties.get(key, ""),
@@ -82,12 +85,25 @@ def environment(tmp_path, monkeypatch):
             return context.items[index] if index < len(context.items) else ""
         return ""
 
+    def gui_rpc(raw):
+        request = json.loads(raw)
+        context.gui_queries.append(request)
+        if context.gui_unavailable:
+            return json.dumps({"id": request["id"], "error": {"code": -32100}})
+        params = request["params"]
+        if request["method"] == "XBMC.GetInfoLabels":
+            result = {name: label(name) for name in params["labels"]}
+        elif request["method"] == "XBMC.GetInfoBooleans":
+            values = {"System.HasModalDialog": context.modal,
+                      "Container.IsUpdating": context.updating,
+                      "Control.IsVisible(55)": True}
+            result = {name: values.get(name, False) for name in params["booleans"]}
+        else:
+            raise AssertionError(request)
+        return json.dumps({"id": request["id"], "result": result})
+
     xbmc = ModuleType("xbmc")
-    xbmc.getInfoLabel = label
-    xbmc.getCondVisibility = lambda name: {
-        "System.HasModalDialog": context.modal,
-        "Container.IsUpdating": context.updating,
-    }.get(name, False)
+    xbmc.executeJSONRPC = gui_rpc
     xbmc.executebuiltin = context.commands.append
     xbmc.log = lambda *args: None
     xbmc.LOGINFO = 1
@@ -485,10 +501,12 @@ def test_existing_autoplay_is_only_suppressed_for_recovery(restore, enabled, exp
         node.test
         for node in ast.walk(tree)
         if isinstance(node, ast.If) and "navigation_restore" in ast.unparse(node.test)
+        and "stream.autoplay.episode" in ast.unparse(node.test)
     ]
     assert len(conditions) == 1
     scope = {
         "get_setting_as_bool": lambda name: enabled,
+        "xbmc": SimpleNamespace(Player=lambda: SimpleNamespace(isPlaying=lambda: False)),
         "self": SimpleNamespace(args={"navigation_restore": "1"} if restore else {}),
     }
     assert eval(compile(ast.Expression(conditions[0]), "<autoplay-condition>", "eval"), scope) is expected
@@ -768,3 +786,27 @@ def test_webshare_fallback_rejects_wrong_episode_or_unsafe_uri():
     assert sc_episode_return.valid_webshare_result(origin, selected, '123', 36, 19)
     assert not sc_episode_return.valid_webshare_result(origin, selected.replace('episode=19', 'episode=20'), '123', 36, 19)
     assert not sc_episode_return.valid_webshare_result(origin + '\")', selected, '123', 36, 19)
+
+
+def test_background_navigation_uses_queued_gui_queries_and_skips_control_zero(environment):
+    env = environment
+    worker = env.make()
+    env.context.focus_id = 0
+    worker.capture()
+    assert not any("Control.IsVisible(0)" in str(q) for q in env.context.gui_queries)
+    env.context.focus_id = 55
+    worker.capture()
+    assert worker.state["checkpoint"]["item"] == "/Play/123/36/8"
+    assert any("ListItem.FileNameAndPath" in q["params"].get("labels", [])
+               for q in env.context.gui_queries)
+
+
+def test_gui_shutdown_does_not_fall_back_to_direct_list_reads(environment):
+    env = environment
+    worker = env.make()
+    worker.capture()
+    snapshot = json.dumps(worker.state)
+    env.context.gui_unavailable = True
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        worker.capture()
+    assert json.dumps(worker.state) == snapshot

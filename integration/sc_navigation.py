@@ -23,6 +23,28 @@ FULLSCREEN_VIDEO = 12005
 RETRY_PROPERTY = 'SC.navigation.restore.transient'
 
 
+def gui_info(method, argument, names):
+    # Kodi's application messenger resolves these on its GUI thread. Direct
+    # getInfoLabel calls from this worker can race with the native video list.
+    request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': {argument: names}}
+    result = json.loads(xbmc.executeJSONRPC(json.dumps(request))).get('result')
+    if not isinstance(result, dict) or any(name not in result for name in names):
+        raise RuntimeError('Kodi GUI information is temporarily unavailable')
+    return result
+
+
+def gui_labels(*names):
+    return gui_info('XBMC.GetInfoLabels', 'labels', names)
+
+
+def gui_label(name):
+    return gui_labels(name)[name]
+
+
+def gui_condition(name):
+    return gui_info('XBMC.GetInfoBooleans', 'booleans', (name,))[name]
+
+
 def route_args(uri):
     parts = urlsplit(uri)
     if parts.scheme != 'plugin' or parts.netloc != ADDON_ID:
@@ -180,23 +202,39 @@ class NavigationRecovery:
 
     @staticmethod
     def _list_control(window, preferred=None):
-        for identifier in dict.fromkeys([window.getFocusId(), preferred]):
-            if identifier is None:
+        try:
+            focused = window.getFocusId()
+        except RuntimeError:
+            focused = None
+        for identifier in dict.fromkeys([focused, preferred]):
+            if not isinstance(identifier, int) or identifier <= 0:
                 continue
             try:
                 control = window.getControl(identifier)
-                if hasattr(control, 'selectItem') and control.isVisible():
+                if hasattr(control, 'selectItem') and gui_condition('Control.IsVisible(%s)' % identifier):
                     return identifier, control
             except (RuntimeError, TypeError):
                 pass
         return None, None
 
     @staticmethod
-    def _episode_index(identifier, item):
-        count = (xbmc.getInfoLabel('Container(%s).NumAllItems' % identifier)
-                 or xbmc.getInfoLabel('Container(%s).NumItems' % identifier))
-        for index in range(int(count or '0') + 1):
-            uri = xbmc.getInfoLabel('Container(%s).ListItemAbsolute(%s).FileNameAndPath' % (identifier, index))
+    def _list_size(identifier):
+        labels = ('Container(%s).NumAllItems' % identifier, 'Container(%s).NumItems' % identifier)
+        values = gui_labels(*labels)
+        return int(values[labels[0]] or values[labels[1]] or '0')
+
+    @staticmethod
+    def _list_paths(identifier, size):
+        # Keep scans short enough for the GUI to continue rendering between batches.
+        template = 'Container(%s).ListItemAbsolute(%%s).FileNameAndPath' % identifier
+        for start in range(0, size + 1, 24):
+            labels = tuple(template % index for index in range(start, min(start + 24, size + 1)))
+            values = gui_labels(*labels)
+            for index, name in enumerate(labels, start):
+                yield index, values[name]
+
+    def _episode_index(self, identifier, item, size):
+        for index, uri in self._list_paths(identifier, size):
             if item_key(uri) == item:
                 return index
         return None
@@ -215,10 +253,10 @@ class NavigationRecovery:
             # The list can appear briefly while Kodi replaces one video with the next.
             # Keep the origin until the selection moves or the user leaves the list.
             return False
-        if xbmc.getCondVisibility('System.HasModalDialog'):
+        if gui_condition('System.HasModalDialog'):
             return True
         if checkpoint['folder'] == folder:
-            index = self._episode_index(identifier, target)
+            index = self._episode_index(identifier, target, self._list_size(identifier))
             if index is not None:
                 window.setFocusId(identifier)
                 control.selectItem(index)
@@ -247,14 +285,13 @@ class NavigationRecovery:
         window_id = xbmcgui.getCurrentWindowId()
         home = xbmcgui.Window(10000)
         playing = self.player.isPlayback()
-        inside = window_id == VIDEO_WINDOW and safe_folder(xbmc.getInfoLabel('Container.FolderPath'))
+        folder = safe_folder(gui_label('Container.FolderPath')) if window_id == VIDEO_WINDOW else ''
         # Only the plugin invocation marks entry. During window activation Kodi
         # can still expose the previous season before the new root request runs.
-        if not inside and not (self.player.is_my_plugin and playing):
+        if not folder and not (self.player.is_my_plugin and playing):
             home.clearProperty(episode_return.INSIDE_PROPERTY)
         if window_id == VIDEO_WINDOW:
-            folder = safe_folder(xbmc.getInfoLabel('Container.FolderPath'))
-            updating = xbmc.getCondVisibility('Container.IsUpdating')
+            updating = gui_condition('Container.IsUpdating')
             if self.playback_origin and not updating and folder != self.playback_origin[0]:
                 self.playback_origin = None
             if folder and not updating:
@@ -262,8 +299,12 @@ class NavigationRecovery:
                 identifier, control = self._list_control(window, checkpoint.get('control'))
                 if control is not None:
                     # Native media containers do not populate Python ControlList.vecItems.
-                    position = xbmc.getInfoLabel('Container(%s).CurrentItem' % identifier)
-                    key = item_key(xbmc.getInfoLabel('ListItem.FileNameAndPath'))
+                    position_label = 'Container(%s).CurrentItem' % identifier
+                    labels = gui_labels('Container.FolderPath', position_label, 'ListItem.FileNameAndPath')
+                    if safe_folder(labels['Container.FolderPath']) != folder:
+                        return
+                    position = labels[position_label]
+                    key = item_key(labels['ListItem.FileNameAndPath'])
                     if key:
                         if self._return_from_playback(folder, key, checkpoint, window, identifier, control, playing):
                             return
@@ -303,7 +344,7 @@ class NavigationRecovery:
                 checkpoint['active'] = True
                 self._update(checkpoint)
             return
-        if window_id not in (VIDEO_WINDOW, FULLSCREEN_VIDEO) or not safe_folder(xbmc.getInfoLabel('Container.FolderPath')):
+        if window_id != FULLSCREEN_VIDEO and not folder:
             if checkpoint.get('active'):
                 checkpoint['active'] = False
                 self._update(checkpoint)
@@ -345,10 +386,10 @@ class NavigationRecovery:
                 xbmc.log('[SC navigation] Webshare return invalid: ' + type(error).__name__ + ' ' + str(error), xbmc.LOGINFO)
             home.clearProperty(episode_return.REQUEST_PROPERTY)
             return False
-        if self.monitor.is_DPMS or self.monitor.is_screensaver or xbmc.getCondVisibility('Container.IsUpdating'):
+        if self.monitor.is_DPMS or self.monitor.is_screensaver or gui_condition('Container.IsUpdating'):
             return True
         window = xbmcgui.getCurrentWindowId()
-        folder = xbmc.getInfoLabel('Container.FolderPath')
+        folder = gui_label('Container.FolderPath')
         webshare_return = (data.get('source') == 'webshare-stop'
                            and folder == data.get('origin')
                            and folder.startswith('plugin://plugin.video.sc.websharebridge/'))
@@ -393,28 +434,24 @@ class NavigationRecovery:
         except (ValueError, TypeError, KeyError, AttributeError):
             home.clearProperty(resume_browse.FOCUS_PROPERTY)
             return False
-        if xbmcgui.getCurrentWindowId() != VIDEO_WINDOW or xbmc.getCondVisibility('Container.IsUpdating'):
+        if xbmcgui.getCurrentWindowId() != VIDEO_WINDOW or gui_condition('Container.IsUpdating'):
             return False
-        current = safe_folder(xbmc.getInfoLabel('Container.FolderPath'))
+        current = safe_folder(gui_label('Container.FolderPath'))
         if urlsplit(route_args(current).get('url', '')).path != expected['route']:
             return False
         window = xbmcgui.Window(VIDEO_WINDOW)
         identifier, control = self._list_control(window)
         if control is None:
             return False
-        count = (xbmc.getInfoLabel('Container(%s).NumAllItems' % identifier)
-                 or xbmc.getInfoLabel('Container(%s).NumItems' % identifier))
-        if not count or int(count) == 0:
+        size = self._list_size(identifier)
+        if not size:
             return False
-        for index in range(int(count) + 1):
-            uri = xbmc.getInfoLabel('Container(%s).ListItemAbsolute(%s).FileNameAndPath' % (identifier, index))
-            if item_key(uri) == expected['item']:
-                window.setFocusId(identifier)
-                control.selectItem(index)
-                home.clearProperty(resume_browse.FOCUS_PROPERTY)
-                return True
+        index = self._episode_index(identifier, expected['item'], size)
+        if index is not None:
+            window.setFocusId(identifier)
+            control.selectItem(index)
         home.clearProperty(resume_browse.FOCUS_PROPERTY)
-        return False
+        return index is not None
 
     def restore(self):
         now = time.monotonic()
@@ -425,7 +462,7 @@ class NavigationRecovery:
         if self.player.isPlayback():
             self._finish_restore()
             return
-        if xbmc.getCondVisibility('System.HasModalDialog') or xbmc.getCondVisibility('Container.IsUpdating'):
+        if gui_condition('System.HasModalDialog') or gui_condition('Container.IsUpdating'):
             if now - self.started > self.RESTORE_TIMEOUT:
                 self._finish_restore()
             return
@@ -434,9 +471,9 @@ class NavigationRecovery:
             return
         checkpoint = self.state['checkpoint']
         window_id = xbmcgui.getCurrentWindowId()
-        current = safe_folder(xbmc.getInfoLabel('Container.FolderPath'))
+        raw_folder = gui_label('Container.FolderPath')
+        current = safe_folder(raw_folder)
         if not self.issued:
-            raw_folder = xbmc.getInfoLabel('Container.FolderPath')
             if self.webshare_origin and raw_folder != self.webshare_origin:
                 self._finish_restore()
                 return
@@ -495,16 +532,10 @@ class NavigationRecovery:
         identifier, control = self._list_control(window, checkpoint.get('control'))
         if control is None:
             return
-        count = (xbmc.getInfoLabel('Container(%s).NumAllItems' % identifier)
-                 or xbmc.getInfoLabel('Container(%s).NumItems' % identifier))
-        if not count or int(count) == 0:
+        size = self._list_size(identifier)
+        if not size:
             return
-        position = None
-        for index in range(int(count) + 1):
-            uri = xbmc.getInfoLabel('Container(%s).ListItemAbsolute(%s).FileNameAndPath' % (identifier, index))
-            if item_key(uri) == checkpoint['item']:
-                position = index
-                break
+        position = self._episode_index(identifier, checkpoint['item'], size)
         if position is not None:
             window.setFocusId(identifier)
             control.selectItem(position)
@@ -523,7 +554,7 @@ class NavigationRecovery:
         if now > self.deadline or xbmcgui.getCurrentWindowId() != VIDEO_WINDOW:
             self._finish_restore()
             return
-        current = xbmc.getInfoLabel('Container.FolderPath')
+        current = gui_label('Container.FolderPath')
         if current != folder:
             if safe_folder(current) == self.state['checkpoint']['folder']:
                 return
@@ -533,12 +564,10 @@ class NavigationRecovery:
         identifier, control = self._list_control(window)
         if control is None:
             return
-        count = (xbmc.getInfoLabel('Container(%s).NumAllItems' % identifier)
-                 or xbmc.getInfoLabel('Container(%s).NumItems' % identifier))
-        if not count or int(count) == 0:
+        size = self._list_size(identifier)
+        if not size:
             return
-        for index in range(int(count) + 1):
-            candidate = xbmc.getInfoLabel('Container(%s).ListItemAbsolute(%s).FileNameAndPath' % (identifier, index))
+        for index, candidate in self._list_paths(identifier, size):
             if candidate == item:
                 window.setFocusId(identifier)
                 control.selectItem(index)
