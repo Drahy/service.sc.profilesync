@@ -15,6 +15,7 @@ from .kra import Kra
 from .local import identity, read, write
 from .lifecycle import ProfileMonitor, SyncStopped
 from .policy import SC_SETTINGS, NEXT_SETTINGS, KODI_SETTINGS, PROFILE_SETTINGS, shared_setting
+from .profile_backup import ProfileBackup
 from .worker import Worker
 from .schedule import Schedule
 from .subtitles import SubtitleService
@@ -43,6 +44,12 @@ class Runtime:
         self.database = Path(xbmcvfs.translatePath(sc.getAddonInfo("profile"))) / "storage.db"
         self.skin_settings = Path(xbmcvfs.translatePath("special://profile/addon_data/skin.amber/settings.xml"))
         self.core_settings = Path(xbmcvfs.translatePath("special://profile/guisettings.xml"))
+        self.profile_backup = ProfileBackup(
+            self.directory / "profile-backup",
+            self.core_settings,
+            Path(xbmcvfs.translatePath("special://masterprofile/profiles.xml")),
+            Path(xbmcvfs.translatePath("special://logpath/kodi.log")),
+        )
 
     def call_rpc(self, method, params=None):
         self.monitor.check_running()
@@ -119,6 +126,7 @@ class Runtime:
                     resource = self.call_rpc("Addons.GetAddonDetails", {"addonid": value, "properties": ["enabled"]})
                     if not resource["addon"]["enabled"]:
                         return False
+                self.profile_backup.ensure_space()
                 return self.call_rpc("Settings.SetSettingValue", {"setting": key, "value": value}) is True
             except ValueError:
                 return False
@@ -148,6 +156,7 @@ class Runtime:
 
     def persist_preferences(self, preferences):
         self.monitor.check_running()
+        self.profile_backup.ensure_space()
         # Kodi 21's JSON-RPC setter does not save guisettings.xml. This idempotent
         # private skin flag invokes Kodi's native Save without changing the UI.
         xbmc.executebuiltin("Skin.SetBool(scprofilesync.internal.settingssaved,false)", True)
@@ -156,6 +165,13 @@ class Runtime:
             node = saved.find("setting[@id='" + key + "']")
             if node is None or not saved_value_matches(node.text or "", value):
                 raise OSError("Kodi preference was not saved: " + key)
+        self.capture_profile_backup()
+
+    def capture_profile_backup(self):
+        try:
+            self.profile_backup.capture()
+        except OSError:
+            xbmc.log("[service.sc.profilesync] Local profile backup deferred", xbmc.LOGWARNING)
 
     @staticmethod
     def get_sc_setting(key):
@@ -185,6 +201,7 @@ class Runtime:
     def _run(self):
         if self.monitor.wait_for_stop(12):
             return
+        self.capture_profile_backup()
         device = identity(self.directory)
         try:
             saved = read(self.directory / "state.json")
@@ -247,16 +264,15 @@ class Runtime:
             raise
         except Exception as error:
             # Exception messages may contain private URLs; report only the class.
-            self.status(
-                {
-                    "ok": False,
-                    "error": type(error).__name__,
-                    "retry_seconds": schedule.failure(),
-                    "pending_upload": engine.dirty,
-                }
-            )
+            retry = schedule.failure()
             xbmc.log("[service.sc.profilesync] Sync deferred: " + type(error).__name__, xbmc.LOGWARNING)
-            worker.save()
+            try:
+                self.status(
+                    {"ok": False, "error": type(error).__name__, "retry_seconds": retry, "pending_upload": engine.dirty}
+                )
+                worker.save()
+            except OSError:
+                xbmc.log("[service.sc.profilesync] Local checkpoint write deferred", xbmc.LOGWARNING)
 
 
 def saved_value_matches(text, value):

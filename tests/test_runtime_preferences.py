@@ -64,6 +64,9 @@ def runtime(monkeypatch, tmp_path):
     result.sc = Addon("plugin.video.stream-cinema")
     result.upnext = Addon("service.upnext")
     result.skin_settings = tmp_path / "missing-skin-settings.xml"
+    result.profile_backup = module.ProfileBackup(
+        tmp_path / "profile-backup", tmp_path / "guisettings.xml", tmp_path / "profiles.xml", tmp_path / "kodi.log"
+    )
     result.window = SimpleNamespace(clearProperty=lambda key: None)
     result.setting_ids = {}
     result.monitor = SimpleNamespace(
