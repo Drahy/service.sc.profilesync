@@ -41,6 +41,7 @@ class Runtime:
         sc = xbmcaddon.Addon("plugin.video.stream-cinema")
         self.window = self.monitor.window
         self.setting_ids = {}
+        self.settings_reset = False
         self.database = Path(xbmcvfs.translatePath(sc.getAddonInfo("profile"))) / "storage.db"
         self.skin_settings = Path(xbmcvfs.translatePath("special://profile/addon_data/skin.amber/settings.xml"))
         self.core_settings = Path(xbmcvfs.translatePath("special://profile/guisettings.xml"))
@@ -167,6 +168,18 @@ class Runtime:
                 raise OSError("Kodi preference was not saved: " + key)
         self.capture_profile_backup()
 
+    def capture_native_settings(self, snapshot):
+        root = ET.parse(self.core_settings).getroot()
+        profile_id = self.profile_backup.profile_id(root)
+        if not self.settings_reset:
+            return profile_id, ()
+        keys = set()
+        for node in root.findall("setting[@default='true']"):
+            key = "setting|kodi|" + node.get("id", "")
+            if key in snapshot and saved_value_matches(node.text or "", snapshot[key]):
+                keys.add(key)
+        return profile_id, keys
+
     def capture_profile_backup(self):
         try:
             self.profile_backup.capture()
@@ -201,7 +214,6 @@ class Runtime:
     def _run(self):
         if self.monitor.wait_for_stop(12):
             return
-        self.capture_profile_backup()
         device = identity(self.directory)
         try:
             saved = read(self.directory / "state.json")
@@ -210,6 +222,8 @@ class Runtime:
             path.rename(path.with_name("state.corrupt-" + str(int(time.time())) + ".json"))
             saved = None
         engine = Engine(device, saved)
+        self.settings_reset = self.profile_backup.detect_recreated_settings(engine.native_profile_id)
+        self.capture_profile_backup()
         adapter = Adapter(
             self.database, self.preferences, self.apply_preference, self.invalidate, self.persist_preferences
         )
@@ -221,6 +235,7 @@ class Runtime:
             playing=lambda: bool(xbmc.Player().isPlaying()),
             status=self.status,
             check_running=self.monitor.check_running,
+            native_settings=self.capture_native_settings,
         )
         schedule = Schedule()
         subtitles = SubtitleService(

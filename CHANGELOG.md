@@ -12,6 +12,10 @@
 - **Start sequential episodes from the beginning by default:** For episodes requested by Up Next, offer a saved resume time for five seconds before starting from the beginning, with full-width choices arranged vertically. Suppress duplicate requests for the same transition while preserving retries after cancellation or failure. Pause the deadline while navigating the choice and let Back, Stop or Cancel abandon playback. Preserve ordinary manual resume behavior and saved positions. Install the companion Stream Cinema integration separately; the official Up Next package remains unchanged.
 - **Use playback controls alongside Up Next:** Provide the optional playback-controls patch for Up Next 1.3.0 together with the maintainer's upstream file-handoff timing fix. Let initial OK/Select open the native OSD, use Up to return from Next/Close to playback-control focus, and restore the popup after Kodi hides it while controls are open, including when a dedicated OSD action is used with the option disabled. Preserve Stop/Back behavior and pause-aware automatic advancement. Enable the new local option explicitly on each device; the released SC Profile Sync package remains unchanged.
 
+## 0.1.10 — 2026-12-05
+
+- **Keep shared preferences after a Kodi profile reset:** Detect recreated Kodi settings even after the original startup log has rotated. Keep the existing shared choices when the recovering device reports default interface sounds, subtitle languages, update mode or other Kodi preferences. Continue syncing viewing history and explicit local preference changes.
+
 ## 0.1.9 — 2026-12-05
 
 - **Keep a local recovery copy of Kodi settings:** Back up validated Kodi settings and profile files on each device. Preserve the previous settings if Kodi reports that it recreated them at startup, and defer Profile Sync’s native setting writes when storage is too low.

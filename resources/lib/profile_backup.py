@@ -65,6 +65,23 @@ class ProfileBackup:
             if any(first in line and last in line and name in line for line in startup.splitlines())
         }
 
+    @staticmethod
+    def profile_id(settings):
+        return settings.findtext("setting[@id='services.deviceuuid']") or None
+
+    def detect_recreated_settings(self, previous_id):
+        live_path, root, required = self.files[0]
+        live = valid_xml(live_path, root, required)
+        backup = valid_xml(self.directory / live_path.name, root, required)
+        actual = self.profile_id(ET.fromstring(live)) if live else None
+        if not previous_id and backup:
+            previous_id = self.profile_id(ET.fromstring(backup))
+        if previous_id and actual and previous_id != actual:
+            if self.failed_startup_files is None:
+                self.failed_startup_files = set()
+            self.failed_startup_files.add(live_path.name)
+        return bool(self.failed_startup_files and live_path.name in self.failed_startup_files)
+
     def ensure_space(self):
         # Kodi rewrites live XML while the backup and the existing sync checkpoint
         # can also need space. Defer our save when that space is not available.

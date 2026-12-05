@@ -205,3 +205,21 @@ def test_monitor_callbacks_queue_work_without_running_the_worker(monkeypatch, tm
         monitor.pending.clear()
     monitor.onSettingsChanged()
     assert monitor.settings_changed.is_set() and monitor.pending.is_set()
+
+
+def test_only_unchanged_core_defaults_are_withheld_on_a_reset_boot(monkeypatch, tmp_path):
+    client, _ = runtime(monkeypatch, tmp_path)
+    client.settings_reset = True
+    client.core_settings = tmp_path / "guisettings.xml"
+    client.core_settings.write_text(
+        '<settings><setting id="services.deviceuuid">local</setting>'
+        '<setting id="audiooutput.guisoundmode" default="true">1</setting>'
+        '<setting id="subtitles.languages" default="true">English</setting>'
+        '<setting id="filelists.showextensions">false</setting></settings>'
+    )
+    snapshot = {
+        "setting|kodi|audiooutput.guisoundmode": 1,
+        "setting|kodi|subtitles.languages": ["Czech", "English"],
+        "setting|kodi|filelists.showextensions": False,
+    }
+    assert client.capture_native_settings(snapshot) == ("local", {"setting|kodi|audiooutput.guisoundmode"})

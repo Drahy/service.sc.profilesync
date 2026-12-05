@@ -9,12 +9,14 @@ from .season_reset import MARKER
 
 
 class Worker:
-    def __init__(self, engine, adapter, backend, checkpoint, playing=None, status=None, check_running=None):
+    def __init__(self, engine, adapter, backend, checkpoint, playing=None, status=None, check_running=None,
+                 native_settings=None):
         self.engine, self.adapter, self.backend = engine, adapter, backend
         self.checkpoint = checkpoint
         self.playing = playing or (lambda: False)
         self.status = status or (lambda value: None)
         self.check_running = check_running or (lambda: None)
+        self.native_settings = native_settings
         self.downloaded = set()
         self.last_saved = None
 
@@ -29,8 +31,12 @@ class Worker:
     def capture(self):
         self.check_running()
         snapshot, clocks = self.adapter.snapshot()
-        if not self.engine.initialized or snapshot != self.engine.observed:
-            self.engine.capture(snapshot, clocks)
+        profile_id, withheld = self.native_settings(snapshot) if self.native_settings else (None, ())
+        profile_changed = profile_id is not None and profile_id != self.engine.native_profile_id
+        if not self.engine.initialized or snapshot != self.engine.observed or profile_changed:
+            self.engine.capture(snapshot, clocks, withheld)
+            if profile_changed:
+                self.engine.native_profile_id = profile_id
             self.save()
         return snapshot
 

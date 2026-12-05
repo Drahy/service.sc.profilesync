@@ -55,3 +55,23 @@ def test_low_storage_defers_native_save_until_space_is_available(tmp_path, monke
     monkeypatch.setattr("resources.lib.profile_backup.shutil.disk_usage", lambda _: SimpleNamespace(free=5_000_000))
     backup.ensure_space()
     assert settings.read_bytes() == AMBER
+
+
+def test_changed_local_profile_identity_detects_reset_after_log_rotation(tmp_path):
+    settings = tmp_path / "guisettings.xml"
+    profiles = tmp_path / "profiles.xml"
+    logfile = tmp_path / "kodi.log"
+    directory = tmp_path / "backup"
+    logfile.write_text("Starting Kodi (21.3)\n")
+    previous = AMBER.replace(b"</settings>", b'<setting id="services.deviceuuid">old</setting></settings>')
+    current = DEFAULT.replace(b"</settings>", b'<setting id="services.deviceuuid">new</setting></settings>')
+    settings.write_bytes(previous)
+    ProfileBackup(directory, settings, profiles, logfile).capture()
+    settings.write_bytes(current)
+
+    restarted = ProfileBackup(directory, settings, profiles, logfile)
+    assert restarted.detect_recreated_settings(None)
+    restarted.capture()
+    assert (directory / "guisettings.before-reset.xml").read_bytes() == previous
+    assert (directory / "guisettings.xml").read_bytes() == previous
+    assert not ProfileBackup(directory, settings, profiles, logfile).detect_recreated_settings("new")

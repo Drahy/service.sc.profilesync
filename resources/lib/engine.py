@@ -165,6 +165,7 @@ class Engine:
         self.counter = (saved or {}).get("counter", 0)
         self.generation = (saved or {}).get("generation", 0)
         self.dirty = (saved or {}).get("dirty", False)
+        self.native_profile_id = (saved or {}).get("native_profile_id")
         skin = self.records.get(SKIN_KEY)
         if skin is not None and is_skin_fallback(SKIN_KEY, skin["value"]):
             del self.records[SKIN_KEY]
@@ -176,7 +177,7 @@ class Engine:
         self.counter += 1
         return [self.clock, self.counter, self.device]
 
-    def capture(self, snapshot, bootstrap_clocks=None):
+    def capture(self, snapshot, bootstrap_clocks=None, withheld=()):
         """Only actual local changes acquire a new version; imported values do not echo."""
         initial = not self.initialized
         clocks = bootstrap_clocks or {}
@@ -192,7 +193,9 @@ class Engine:
             old = self.observed.get(key)
             if key.startswith("setting|") and key not in snapshot:
                 continue  # An unavailable addon/settings file is not an explicit preference reset.
-            if is_skin_fallback(key, value) or not valid_key(key) or (key in self.observed and value == old):
+            if key in withheld or is_skin_fallback(key, value):
+                continue
+            if not valid_key(key) or (key in self.observed and value == old):
                 continue
             if MARKER.fullmatch(key):
                 # The reserved episode "-" is understood as a no-op deletion by
@@ -282,5 +285,6 @@ class Engine:
     def state(self):
         return {
             key: getattr(self, key)
-            for key in ("records", "observed", "initialized", "clock", "counter", "generation", "dirty")
+            for key in ("records", "observed", "initialized", "clock", "counter", "generation",
+                        "dirty", "native_profile_id")
         }

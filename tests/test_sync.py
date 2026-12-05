@@ -288,6 +288,41 @@ def test_legacy_fallback_keeps_local_candidate_and_other_profile_records(tmp_pat
     assert emitted["records"][SKIN_KEY]["value"] == "skin.amber"
 
 
+def test_profile_reset_defaults_do_not_replace_shared_choices_across_restarts(tmp_path):
+    backend = Backend()
+    mode = "setting|kodi|audiooutput.guisoundmode"
+    languages = "setting|kodi|subtitles.languages"
+    established = {"audiooutput.guisoundmode": 0, "subtitles.languages": ["Czech", "English"]}
+    reset, _, local = replica(tmp_path, DEVICE_A, backend, preferences={"kodi": dict(established)})
+    peer, _, other = replica(tmp_path, DEVICE_B, backend, preferences={"kodi": dict(established)})
+    reset.sync()
+    peer.sync()
+    trusted = {k: copy.deepcopy(reset.engine.records[k]) for k in (mode, languages)}
+
+    local["kodi"].update({"audiooutput.guisoundmode": 1, "subtitles.languages": ["English"],
+                          "filelists.showextensions": False})
+    reset.native_settings = lambda snapshot: ("new-local-id", {mode, languages})
+    reset.capture()
+    checkpoint = read(reset.checkpoint)
+    assert checkpoint["native_profile_id"] == "new-local-id"
+    assert checkpoint["observed"][mode] == 1
+    assert {k: checkpoint["records"][k] for k in trusted} == trusted
+
+    restarted = Worker(Engine(DEVICE_A, checkpoint), reset.adapter, backend, reset.checkpoint)
+    restarted.sync()
+    peer.sync()
+    assert {k: local["kodi"][k] for k in established} == established
+    assert {k: other["kodi"][k] for k in established} == established
+    assert other["kodi"]["filelists.showextensions"] is False
+    for payload in backend.files.values():
+        assert b"new-local-id" not in payload
+
+    local["kodi"]["audiooutput.guisoundmode"] = 1
+    restarted.sync()
+    peer.sync()
+    assert other["kodi"]["audiooutput.guisoundmode"] == 1
+
+
 def test_failed_native_save_is_retried_before_the_import_is_acknowledged(tmp_path):
     backend = Backend()
     a, _, _ = replica(tmp_path, DEVICE_A, backend, preferences={"kodi": {"subtitles.fontsize": 48}})

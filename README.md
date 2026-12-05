@@ -57,6 +57,8 @@ Before acknowledging a captured or imported core/Amber preference, the service r
 
 Kodi writes its native XML settings directly, so an interrupted write can leave Kodi to recreate its defaults at the next start. Profile Sync saves validated local copies of `guisettings.xml` and `profiles.xml` under `addon_data/service.sc.profilesync/profile-backup`. If Kodi reports a reset at startup, the last good copy is kept as `*.before-reset.xml` and fresh defaults do not replace it during that run. These files stay on the originating device. A full XML recovery uses the backup with Kodi stopped. Profile Sync defers its native setting changes when storage is too low to save them safely.
 
+When Kodi recreates its settings, Profile Sync treats untouched native defaults as local observations. It preserves the previous shared preferences and can restore them on the recovering device. The native settings identity stays in the local checkpoint, is never uploaded and lets the service detect a reset after the original startup log has rotated.
+
 ## Subtitle audio rule
 
 **Hide subtitles with Czech audio** is enabled by default and is itself synchronized. It disables all subtitle tracks, including forced tracks, when the current audio is tagged as Czech. For other audio it selects complete Czech subtitles, falls back to English and hides unsupported-language tracks. Switching audio tracks re-evaluates the choice. An explicit subtitle-off choice is retained for the current non-Czech track until a new playback/audio/stream selection.
