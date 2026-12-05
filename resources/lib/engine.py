@@ -4,7 +4,7 @@ import copy
 import hashlib
 import json
 import time
-from .policy import shared_setting
+from .policy import SKIN_KEY, is_skin_fallback, shared_setting
 from .profile import timestamp
 from .season_reset import MARKER, affected_season
 
@@ -165,6 +165,11 @@ class Engine:
         self.counter = (saved or {}).get("counter", 0)
         self.generation = (saved or {}).get("generation", 0)
         self.dirty = (saved or {}).get("dirty", False)
+        skin = self.records.get(SKIN_KEY)
+        if skin is not None and is_skin_fallback(SKIN_KEY, skin["value"]):
+            del self.records[SKIN_KEY]
+            self.observed.pop(SKIN_KEY, None)
+            self.dirty = True
 
     def version(self):
         self.clock = max(self.clock, self.now())
@@ -187,7 +192,7 @@ class Engine:
             old = self.observed.get(key)
             if key.startswith("setting|") and key not in snapshot:
                 continue  # An unavailable addon/settings file is not an explicit preference reset.
-            if not valid_key(key) or (key in self.observed and value == old):
+            if is_skin_fallback(key, value) or not valid_key(key) or (key in self.observed and value == old):
                 continue
             if MARKER.fullmatch(key):
                 # The reserved episode "-" is understood as a no-op deletion by
@@ -243,6 +248,8 @@ class Engine:
         changed += self.apply_season_resets(ranges)
         for key, record in incoming.items():
             if not valid_record(key, record) or MARKER.fullmatch(key):
+                continue
+            if is_skin_fallback(key, record["value"]):
                 continue
             effective = expire_record(key, record, ranges)
             old = self.records.get(key)

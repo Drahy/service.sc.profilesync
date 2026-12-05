@@ -47,6 +47,8 @@ Quit and native service-abort requests cancel pending profile work, including up
 
 Common preferences include Kodi interface/audio languages, regional formats, keyboard layouts, subtitle font/size/style/position, skin theme/font, installed skin/sound/subtitle-service selections, file-list and video-library display options, seeking steps, and global update mode. Stream Cinema genre/menu/Skip options, parental-control choices and startup behavior are shared alongside its existing quality/language preferences. Up Next's activation toggle and the profile service's local/cloud intervals are also shared.
 
+Kodi’s default Estuary skin is a local fallback. It cannot replace a shared skin selection, even in a snapshot from an older client. An installed shared skin can be restored after Kodi resets its settings. Keep all clients current so older versions cannot apply fallback records to each other.
+
 Resource selections apply only when that addon is already installed and enabled; synchronization does not install addons or download language packs. Platform-specific settings unavailable on a device are retained without being written there. Up Next logging/demo mode, the profile service's local pause switch and per-addon update rules remain local. Keep protection for patched addons enabled on each device.
 
 The exact allowlists are in [policy.py](resources/lib/policy.py). Hardware-related stream bitrate/HDR/Dolby Vision/channel filters, display/HDR brightness, security controls, account settings and local paths are excluded. Custom widgets/menus, favourites, keymaps and complete addon installations are separate files rather than supported preference fields; retain their local backups.

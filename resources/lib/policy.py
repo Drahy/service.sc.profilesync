@@ -117,6 +117,14 @@ KODI_SETTINGS = {
 }
 
 
+SKIN_KEY = "setting|kodi|lookandfeel.skin"
+
+
+def is_skin_fallback(key, value):
+    """Kodi recreates this value when it cannot read the profile settings."""
+    return key == SKIN_KEY and value in (None, "skin.estuary")
+
+
 def shared_setting(addon, key):
     if addon == "plugin.video.stream-cinema":
         return key in SC_SETTINGS

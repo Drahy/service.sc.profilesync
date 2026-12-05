@@ -4,6 +4,7 @@ import time
 from .engine import decode, encode
 from .kra import NAME, PREFIX, KraError
 from .local import write
+from .policy import is_skin_fallback
 from .season_reset import MARKER
 
 
@@ -50,7 +51,9 @@ class Worker:
             except (ValueError, KeyError, KraError):
                 continue
             # Fresh devices and newly supported preferences restore cloud values first.
-            for key in data["records"]:
+            for key, record in data["records"].items():
+                if is_skin_fallback(key, record["value"]):
+                    continue  # Keep a local skin candidate when an older peer sent the Kodi default.
                 old = self.engine.records.get(key)
                 if key.startswith("setting|") and old and old["v"][0] == 0 and old["v"][2] == self.engine.device:
                     self.engine.records.pop(key)

@@ -13,6 +13,7 @@ from resources.lib.engine import Engine, decode, encode, valid_key
 from resources.lib.kra import KraError, NAME, PREFIX
 from resources.lib.local import read
 from resources.lib.profile import apply_rows, export
+from resources.lib.policy import SKIN_KEY
 from resources.lib.worker import Worker
 from resources.lib.cancellation import SyncStopped
 
@@ -232,6 +233,59 @@ def test_new_common_preferences_cross_devices_without_copying_local_account(tmp_
     assert prefs["service.sc.profilesync"]["remote_interval"] == "90"
     assert prefs["service.upnext"]["disableNextUp"] == "false"
     assert prefs["plugin.video.stream-cinema"]["kraska.pass"] == "device-b"
+
+
+
+def test_kodi_reset_cannot_publish_default_and_recovers_shared_skin(tmp_path):
+    backend = Backend()
+    original, _, local = replica(
+        tmp_path, DEVICE_A, backend, preferences={"kodi": {"lookandfeel.skin": "skin.amber"}}
+    )
+    peer, _, other = replica(
+        tmp_path, DEVICE_B, backend, preferences={"kodi": {"lookandfeel.skin": "skin.amber"}}
+    )
+    original.sync()
+    peer.sync()
+    selected = copy.deepcopy(original.engine.records[SKIN_KEY])
+    local["kodi"]["lookandfeel.skin"] = "skin.estuary"
+    local["kodi"]["subtitles.fontsize"] = 48
+    original.sync()
+    peer.sync()
+
+    assert original.engine.records[SKIN_KEY] == selected
+    assert local["kodi"]["lookandfeel.skin"] == other["kodi"]["lookandfeel.skin"] == "skin.amber"
+    assert other["kodi"]["subtitles.fontsize"] == 48
+
+    local["kodi"]["lookandfeel.skin"] = "skin.other"
+    original.engine.now = lambda: selected["v"][0] + 1
+    original.sync()
+    peer.sync()
+    assert other["kodi"]["lookandfeel.skin"] == "skin.other"
+
+
+@pytest.mark.parametrize("old_skin", ["skin.estuary", None])
+def test_legacy_fallback_keeps_local_candidate_and_other_profile_records(tmp_path, old_skin):
+    backend = Backend()
+    future = 1792600000000
+    backend.upload(PREFIX + DEVICE_B + "-000000000001.json", encode(DEVICE_B, 1, {
+        SKIN_KEY: record(old_skin, future, origin=DEVICE_B),
+        "setting|kodi|subtitles.fontsize": record(48, future, origin=DEVICE_B),
+    }))
+    worker, _, local = replica(
+        tmp_path, DEVICE_A, backend, preferences={"kodi": {"lookandfeel.skin": "skin.amber"}}
+    )
+    worker.engine = Engine(DEVICE_A, {
+        "initialized": True,
+        "clock": future,
+        "observed": {SKIN_KEY: "skin.amber"},
+        "records": {SKIN_KEY: record("skin.estuary", future)},
+        "dirty": True,
+    }, now=lambda: future + 1)
+    worker.sync()
+
+    assert local["kodi"] == {"lookandfeel.skin": "skin.amber", "subtitles.fontsize": 48}
+    emitted = decode(backend.files[PREFIX + DEVICE_A + "-000000000001.json"])
+    assert emitted["records"][SKIN_KEY]["value"] == "skin.amber"
 
 
 def test_failed_native_save_is_retried_before_the_import_is_acknowledged(tmp_path):
