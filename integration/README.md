@@ -122,6 +122,23 @@ Each active request holds its session until it exits, including overlapping rang
 
 Recovery requires a working Stream Cinema account session, network access and an item registered by this helper process before sleep. If a resolve fails while Stream Cinema or Profile Sync is refreshing the account token, it briefly waits for the changed token and retries once. It cannot recover handles created before this integration was activated or after the helper itself has restarted and changed port; an expired login requires normal Stream Cinema reauthentication. It does not handle unrelated upstream stream errors. The companion integration must be reapplied to a reviewed helper update and is not included in the released profile-sync ZIP.
 
+## Switch Kra servers during buffering
+
+On the reviewed SC Helper 1.22.1 Kodi build, check and apply
+`sc-helper-server-failover.patch`. Copy `sc_wake_streams.py` and
+`sc_server_failover.py` into the helper root as `wake_streams.py` and
+`server_failover.py`. Install the wrapper between wake recovery and Stop
+cancellation. Restart the helper after playback has stopped.
+
+When Kodi reports sustained buffering of a registered `b01` or `l01` stream,
+the helper tries the other server once per playback handle. It resolves the
+original file with the active account and checks the byte range, complete file
+size, overlap with bytes already delivered and the alternate transfer rate.
+Only then does it continue the same response from the next byte. Failed probes
+leave the original stream available. The switch is local to the current file
+and does not change the stored server preference. Pausing, seeking, reaching
+the end of an episode, and Webshare playback stay on their normal paths.
+
 Isolated tests on both reviewed platform cores cover active-session retention and local 404 recovery for GET ranges and cached HEAD, including cancellation during a pending refresh. They use a loopback fixture and fake account tokens, without changing viewing history or contacting the provider.
 
 ## Optional Amber shutdown guards

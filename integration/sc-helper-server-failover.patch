@@ -1,0 +1,12 @@
+diff --git a/service.py b/service.py
+--- a/service.py
++++ b/service.py
+@@ -74,6 +74,8 @@ def main():
+     install_stream_leases(server, _log_head)
+     from wake_streams import current_account_token, install_wake_streams
+     install_wake_streams(server, current_account_token, _log_head)
++    from server_failover import install_server_failover
++    install_server_failover(server, current_account_token, _log_head)
+     from cancel_reads import install_cancel_reads
+     install_cancel_reads(server, _log_head)
+     from webshare_proxy import install_webshare_proxy

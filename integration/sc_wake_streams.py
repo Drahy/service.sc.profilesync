@@ -65,6 +65,7 @@ def install_wake_streams(server, get_token, log=None):
     class WakeStreamHandler(original):
         _sc_wake_streams = True
         _sc_wake_context = None
+        _sc_stream_registry = registry
 
         def log_message(self, message, *args):
             # The core's request log otherwise includes the account token in
@@ -93,10 +94,11 @@ def install_wake_streams(server, get_token, log=None):
                     registry.remember(parsed.path[len('/stream/'):], *self._sc_wake_context)
             return getattr(super(), json_method)(data, status)
 
-        def _resolve_again(self, entry, token):
+        def _resolve_again(self, entry, token, alternate=None):
             params = {'ident': entry.ident, 'token': token, 'sc_wake': '1'}
-            if entry.server:
-                params['server'] = entry.server
+            preferred = alternate or entry.server
+            if preferred:
+                params['server'] = preferred
             url = 'http://127.0.0.1:%d/play?%s' % (self.server.server_address[1], urlencode(params))
             with urlopen(url, timeout=8) as response:
                 return json.load(response)
