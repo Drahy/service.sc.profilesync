@@ -35,6 +35,8 @@ Failed connections back off to three minutes with the default settings. Device c
 
 ## History and restore
 
+Starting with 0.1.11, **Sync standalone Webshare history through private Kra storage** is an opt-in setting on each device. It shares the file identifier, filename, size, viewing time, position, duration and completion status from confirmed Kodi bookmarks for the companion's standalone files. No provider link, account details or Kodi database is uploaded. Matched episodes retain their Stream Cinema identity. Parentally restricted profiles are excluded. Devices with older software can read the original history section. The bridge and offline Last Seen integration must also be updated to display these files. Seeking depends on the provider and account.
+
 The SC integration opens a show's last shared season and selects its exact last watched episode without starting playback. **All seasons** remains available in the context menu. It resolves saved IDs through current detail routes and pages older entries. After a normal Kodi exit, the updated integration also reopens the last local episode folder and selects its saved episode, including when Exit was reached through Home. Local crash recovery recognizes opaque catalogue aliases through stable item IDs and still restores only an active context. Navigation URLs and browser stacks are not uploaded.
 
 Every installation creates its own identity. **Do not copy `device.json` or `state.json` between devices.** Existing viewing history is merged; a new installation's untouched preference defaults do not replace the existing cloud profile. Later explicit local edits are versioned normally.

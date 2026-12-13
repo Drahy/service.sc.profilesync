@@ -6,17 +6,20 @@ from .kra import NAME, PREFIX, KraError
 from .local import write
 from .policy import is_skin_fallback
 from .season_reset import MARKER
+from .webshare_history import valid_entry
 
 
 class Worker:
     def __init__(self, engine, adapter, backend, checkpoint, playing=None, status=None, check_running=None,
-                 native_settings=None):
+                 native_settings=None, webshare=None):
         self.engine, self.adapter, self.backend = engine, adapter, backend
         self.checkpoint = checkpoint
         self.playing = playing or (lambda: False)
         self.status = status or (lambda value: None)
         self.check_running = check_running or (lambda: None)
         self.native_settings = native_settings
+        self.webshare = webshare
+        self.share_files = False
         self.downloaded = set()
         self.last_saved = None
 
@@ -30,6 +33,26 @@ class Worker:
 
     def capture(self):
         self.check_running()
+        local = self.webshare() if self.webshare else None
+        if self.share_files != (local is not None):
+            self.share_files = local is not None
+            self.downloaded.clear()
+        if self.share_files:
+            added = False
+            for ident, entry in local.items():
+                if not valid_entry(ident, entry):
+                    continue
+                key = "webshare|" + ident
+                previous = self.engine.records.get(key)
+                if previous and previous["v"][0] >= entry["played"]:
+                    continue
+                # Import time is not playback time. A stale native bookmark
+                # must never supersede a later watch on another device.
+                self.engine.records[key] = {"v": [entry["played"], 0, self.engine.device], "value": entry}
+                self.engine.dirty = True
+                added = True
+            if added:
+                self.save()
         snapshot, clocks = self.adapter.snapshot()
         profile_id, withheld = self.native_settings(snapshot) if self.native_settings else (None, ())
         profile_changed = profile_id is not None and profile_id != self.engine.native_profile_id
@@ -63,7 +86,7 @@ class Worker:
                 old = self.engine.records.get(key)
                 if key.startswith("setting|") and old and old["v"][0] == 0 and old["v"][2] == self.engine.device:
                     self.engine.records.pop(key)
-            pending.append(data["records"])
+            pending.append(self._visible_records(data["records"]))
             for key, record in data["records"].items():
                 if MARKER.fullmatch(key) and (key not in reset_markers or record["v"] > reset_markers[key]["v"]):
                     reset_markers[key] = record
@@ -101,7 +124,7 @@ class Worker:
                     record["v"] = self.engine.version()
             self.engine.generation += 1
             self.save()  # Reserve the name before network I/O; interrupted uploads are not reused.
-            raw = encode(self.engine.device, self.engine.generation, self.engine.records)
+            raw = encode(self.engine.device, self.engine.generation, self._visible_records(self.engine.records))
             name = PREFIX + self.engine.device + "-" + ("%012d" % self.engine.generation) + ".json"
             self.backend.upload(name, raw)
             self.check_running()
@@ -111,3 +134,8 @@ class Worker:
         self.save()
         self.status({"ok": True, "last_success": time.time(), "records": len(self.engine.records), "applied": applied})
         return applied
+
+    def _visible_records(self, records):
+        if self.share_files:
+            return records
+        return {key: value for key, value in records.items() if not key.startswith("webshare|")}

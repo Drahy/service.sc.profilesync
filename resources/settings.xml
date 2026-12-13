@@ -5,6 +5,7 @@
     <setting id="local_interval" label="30002" type="slider" default="15" range="5,5,120" option="int" />
     <setting id="remote_interval" label="30003" type="slider" default="60" range="30,30,300" option="int" />
     <setting id="hide_subtitles_for_czech_audio" label="30004" type="bool" default="true" />
+    <setting id="sync_webshare" label="30017" type="bool" default="false" />
     <setting label="30005" type="action" action="RunScript(service.sc.profilesync)" option="close" />
     <setting label="30006" type="lsep" />
   </category>

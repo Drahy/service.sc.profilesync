@@ -2,14 +2,22 @@
 
 import json
 import copy
+import glob
+import hashlib
 import math
+import os
 import re
+import shutil
+import sqlite3
+import tempfile
 import time
+import uuid
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 FOCUS_PROPERTY = "sc.profile.browse.focus"
+SEASON_ENTRY_PROPERTY = "sc.profile.browse.season_entry"
 SERIES = re.compile(r"^/FGet/(\d+)$")
 SEASON = re.compile(r"^/FGet/(\d+)/(\d+)$")
 LAST = re.compile(r"^(\d+)x([1-9]\d*)$")
@@ -60,8 +68,12 @@ def guarded_loader(load, rate_state=None, now=None):
 
 def most_recent_episode(data):
     """Use a real playback timestamp; keep SC's completed-episode pointer intact."""
+    return episode_visit(data)[1]
+
+
+def episode_visit(data):
     if not isinstance(data, dict):
-        return None
+        return 0, None
     fallback = data.get('last_ep')
     fallback = fallback if isinstance(fallback, str) and LAST.fullmatch(fallback) else None
     candidates = []
@@ -75,11 +87,241 @@ def most_recent_episode(data):
             continue
         episode = '%sx%s' % (int(match.group(1)), int(match.group(2)))
         candidates.append((when, episode == fallback, episode))
-    return max(candidates)[2] if candidates else fallback
+    if not candidates:
+        return 0, fallback
+    when, _, episode = max(candidates)
+    return when, episode
+
+
+def current_visit(show):
+    """A directory URL can outlive a whole run of Up Next episodes."""
+    try:
+        from resources.lib.common.storage import Storage
+        store = Storage('SCKODIItem-' + str(show))
+        store.load(force=True)
+        return episode_visit(store.data)
+    except Exception:
+        return 0, None
+
+
+def current_focus(route, episode):
+    """Refresh a replayed season link without overriding a different season."""
+    request = focus_request(route, episode)
+    if request:
+        _, _, show, season, _ = request['item'].split('/')
+        when, latest = current_visit(show)
+        if when and latest and latest.split('x')[0] == season:
+            return focus_request(route, latest.split('x')[1])
+    return request
+
+
+def localize_art(item, resolve):
+    """Keep history artwork local; never hand a remote image URL to Kodi."""
+    item = copy.deepcopy(item)
+
+    def convert(value):
+        if isinstance(value, dict):
+            return {key: converted for key, raw in value.items()
+                    if (converted := convert(raw)) is not None}
+        if not isinstance(value, str) or not value:
+            return None
+        source = value
+        if source.lower().startswith('image://'):
+            source = unquote(source[len('image://'):].rstrip('/'))
+        if source.lower().startswith(('http://', 'https://')):
+            return resolve(source) if resolve is not None else None
+        if source.startswith(('//', '\\\\')) or ('://' in source and not source.lower().startswith(('special://', 'resource://'))):
+            return None
+        return source
+
+    for field in ('art', 'i18n_art'):
+        if field in item:
+            item[field] = convert(item[field]) or {}
+    # Actor thumbnails can also trigger Kodi's remote image loader.
+    item.pop('cast', None)
+    return item
+
+
+class LocalArtCache:
+    """Resolve Kodi-cached image URLs to files without downloading artwork."""
+
+    def __init__(self, database, thumbnails, archive=None):
+        self.database = database
+        self.thumbnails = os.path.realpath(thumbnails)
+        self.archive = archive
+        self.connection = None
+        self.seen = {}
+
+    def __call__(self, url):
+        if url in self.seen:
+            return self.seen[url]
+        result = None
+        try:
+            digest = hashlib.sha256(url.encode('utf-8')).hexdigest()
+            if self.archive:
+                for ext in ('.jpg', '.png', '.webp'):
+                    archived = os.path.join(self.archive, digest + ext)
+                    if os.path.isfile(archived):
+                        self.seen[url] = archived
+                        return archived
+            if self.connection is None and os.path.isfile(self.database):
+                self.connection = sqlite3.connect(self.database, timeout=0.2)
+            row = self.connection.execute('SELECT cachedurl FROM texture WHERE url=?', (url,)).fetchone() if self.connection else None
+            if row and isinstance(row[0], str):
+                path = os.path.realpath(os.path.join(self.thumbnails, row[0]))
+                if os.path.commonpath((self.thumbnails, path)) == self.thumbnails and os.path.isfile(path):
+                    result = path
+                    ext = os.path.splitext(path)[1].lower()
+                    if self.archive and ext in ('.jpg', '.png', '.webp'):
+                        try:
+                            os.makedirs(self.archive, exist_ok=True)
+                            archived = os.path.join(self.archive, digest + ext)
+                            if not os.path.isfile(archived):
+                                temp = tempfile.NamedTemporaryFile(dir=self.archive, prefix='.art-', delete=False)
+                                temp.close()
+                                try:
+                                    shutil.copyfile(path, temp.name)
+                                    os.replace(temp.name, archived)
+                                finally:
+                                    if os.path.exists(temp.name):
+                                        os.unlink(temp.name)
+                            result = archived
+                        except OSError:
+                            pass
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+        self.seen[url] = result
+        return result
+
+    def close(self):
+        if self.connection:
+            self.connection.close()
+            self.connection = None
+
+
+def remember_playback_metadata(source, target, storage_factory):
+    """Keep a played title's public list metadata; never save stream data."""
+    if (not isinstance(source, dict) or not isinstance(target, tuple) or len(target) != 2
+            or not isinstance(source.get('info'), dict)):
+        return
+    category, ident = target
+    if category not in ('lasts', 'lastf', 'lastd', 'lastk', 'p-lasts', 'p-lastf', 'p-lastd', 'p-lastk'):
+        return
+    if not str(ident).isdigit() or str(source.get('id') or '') != str(ident):
+        return
+    info = source['info']
+    series = category.endswith('lasts')
+    lang = source.get('i18n_info') or {}
+    lang = lang if isinstance(lang, dict) else {}
+    translated = lang.get('cs') or lang.get('en') or {}
+    translated = translated if isinstance(translated, dict) else {}
+    name = (info.get('tvshowtitle') if series else translated.get('title') or info.get('title'))
+    if not isinstance(name, str) or not name.strip():
+        return
+    ident = str(ident)
+    store = storage_factory('sc_history_titles_' + category)
+    titles = store.get('titles') or {}
+    details = store.get('details') or {}
+    titles = dict(titles) if isinstance(titles, dict) else {}
+    details = dict(details) if isinstance(details, dict) else {}
+    if ident not in titles:
+        titles[ident] = name
+        store['titles'] = titles
+    if ident not in details:
+        item = {'type': 'dir' if series else 'video', 'id': ident,
+                'url': ('/FGet/' if series else '/Play/') + ident, 'lid': category,
+                'info': {'title': name, 'mediatype': 'tvshow' if series else 'movie'}}
+        for field in ('art', 'i18n_art', 'unique_ids'):
+            if isinstance(source.get(field), dict):
+                item[field] = copy.deepcopy(source[field])
+        details[ident] = {'at': time.time(), 'item': item}
+        store['details'] = details
+
+
+def recover_cached_metadata(database, lists, titles, details):
+    """Recover known history labels and art from local catalogue responses only."""
+    if not os.path.isfile(database):
+        return
+    wanted = {category: {str(value) for value in values if str(value).isdigit()}
+              for category, values in lists}
+    try:
+        connection = sqlite3.connect(database, timeout=0.2)
+        try:
+            rows = connection.execute('SELECT data FROM simplecache')
+            for (raw,) in rows:
+                try:
+                    response = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(response, dict) or not isinstance(response.get('menu'), list):
+                    continue
+                for source in response['menu']:
+                    if not isinstance(source, dict) or not isinstance(source.get('info'), dict):
+                        continue
+                    ident = str(source.get('id') or '')
+                    info = source['info']
+                    mediatype = info.get('mediatype')
+                    for category, ids in wanted.items():
+                        if ident not in ids or ident in details.setdefault(category, {}):
+                            continue
+                        series = category.endswith('lasts')
+                        if series and mediatype not in ('tvshow', 'season', 'episode'):
+                            continue
+                        if not series and mediatype not in ('movie', 'video'):
+                            continue
+                        localized = source.get('i18n_info') or {}
+                        localized = localized if isinstance(localized, dict) else {}
+                        lang = localized.get('cs') or localized.get('en') or {}
+                        lang = lang if isinstance(lang, dict) else {}
+                        name = (info.get('tvshowtitle') if series and mediatype != 'tvshow'
+                                else lang.get('title') or info.get('title') or info.get('tvshowtitle'))
+                        known = titles.get(category, {}).get(ident)
+                        if isinstance(known, str) and known.strip():
+                            name = known
+                        if not isinstance(name, str) or not name.strip():
+                            continue
+                        copied_info = copy.deepcopy(info)
+                        copied_info.pop('season', None)
+                        copied_info.pop('episode', None)
+                        copied_info.update(title=name, mediatype='tvshow' if series else 'movie')
+                        item = {'type': 'dir' if series else 'video', 'id': ident,
+                                'url': ('/FGet/' if series else '/Play/') + ident,
+                                'lid': category, 'info': copied_info}
+                        for field in ('art', 'i18n_art', 'unique_ids'):
+                            if isinstance(source.get(field), dict):
+                                item[field] = copy.deepcopy(source[field])
+                        titles.setdefault(category, {}).setdefault(ident, name)
+                        details[category][ident] = {'at': 0, 'item': item}
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return
+
+
+def prepare_local_history(lists, titles, details):
+    """Read only local SC and Kodi caches when preparing a history directory."""
+    try:
+        import xbmcaddon
+        import xbmcvfs
+
+        profile = xbmcvfs.translatePath(xbmcaddon.Addon('plugin.video.stream-cinema').getAddonInfo('profile'))
+        recover_cached_metadata(os.path.join(profile, 'simplecache.db'), lists, titles, details)
+        database_dir = xbmcvfs.translatePath('special://database/')
+        candidates = glob.glob(os.path.join(database_dir, 'Textures*.db'))
+
+        def version(path):
+            match = re.search(r'Textures(\d+)\.db$', path, re.IGNORECASE)
+            return int(match.group(1)) if match else -1
+
+        texture = max(candidates, key=version) if candidates else ''
+        return LocalArtCache(texture, xbmcvfs.translatePath('special://thumbnails/'),
+                             os.path.join(profile, 'last_seen_art'))
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return LocalArtCache('', '')
 
 
 def history_response(ids, load, list_id, title, next_title, page=0, size=20, titles=None, details=None, now=None,
-                     rate_state=None):
+                     rate_state=None, local_only=False, local_art=None):
     """Rebuild local history through supported detail routes, without legacy /Last."""
     ids = list(dict.fromkeys(str(value) for value in ids if str(value).isdigit()))
     page = max(0, int(page))
@@ -105,6 +347,9 @@ def history_response(ids, load, list_id, title, next_title, page=0, size=20, tit
         cached = details.get(show)
         if isinstance(cached, dict) and isinstance(cached.get('item'), dict):
             menu.append(copy.deepcopy(cached['item']))
+            continue
+        if local_only:
+            menu.append(unavailable(show))
             continue
         try:
             response = load("/FGet/" + show)
@@ -176,6 +421,8 @@ def history_response(ids, load, list_id, title, next_title, page=0, size=20, tit
             details[show] = {'at': now, 'item': copy.deepcopy(item)}
         menu.append(item)
     menu = [item for item in menu if item is not None]
+    if local_only:
+        menu = [localize_art(item, local_art) for item in menu]
     if (page + 1) * size < len(ids):
         menu.append(
             {"type": "next", "title": next_title, "action": "last", "id": list_id, "url": "/", "page": str(page + 1)}
@@ -192,7 +439,7 @@ def history_response(ids, load, list_id, title, next_title, page=0, size=20, tit
 
 
 def combined_history_response(lists, load, read_item, title, next_title, page=0, size=20, titles=None, details=None, now=None,
-                              rate_state=None):
+                              rate_state=None, local_only=False, local_art=None, webshare=None):
     """Combine existing category lists without modifying their membership."""
     ranked = []
     seen = set()
@@ -215,13 +462,19 @@ def combined_history_response(lists, load, read_item, title, next_title, page=0,
                     except (ValueError, TypeError, AttributeError, OverflowError, OSError):
                         pass
             ranked.append((max(visits, default=0), -rank, category, ident))
+    for ident, entry in (webshare or {}).items():
+        ranked.append((entry['played'] / 1000, 0, 'webshare', ident))
     ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
     page = max(0, int(page))
     menu = []
     load = guarded_loader(load, rate_state=rate_state, now=now)
     for _, _, category, ident in ranked[page * size:(page + 1) * size]:
+        if category == 'webshare':
+            menu.append({'type': 'webshare-history', 'file': webshare[ident]})
+            continue
         row = history_response([ident], load, category, title, next_title,
-                               titles=(titles or {}).get(category, {}), details=(details or {}).get(category, {}), now=now)
+                               titles=(titles or {}).get(category, {}), details=(details or {}).get(category, {}), now=now,
+                               local_only=local_only, local_art=local_art)
         menu.extend(row.get('menu') or [])
     if (page + 1) * size < len(ranked):
         menu.append({'type':'next', 'title':next_title, 'action':'last',
@@ -244,9 +497,34 @@ def last_seen_item(data, read_last):
         return data
     changed = dict(data)
     changed["resume_seasons"] = data["url"]
-    changed["url"] = urlunsplit(("", "", parts.path + "/" + str(int(position.group(1))), parts.query, ""))
+    changed["resume_season"] = str(int(position.group(1)))
     changed["resume_episode"] = str(int(position.group(2)))
+    changed["resume_token"] = uuid.uuid4().hex
     return changed
+
+
+def request_season_entry(route, args, window, now=None):
+    """Queue a one-time transition after Kodi has added the seasons folder."""
+    parts = urlsplit(route or '')
+    show = SERIES.fullmatch(parts.path)
+    season, episode, token = (args.get(key, '') for key in ('resume_season', 'resume_episode', 'resume_token'))
+    if (parts.scheme or parts.netloc or parts.fragment or not show
+            or not re.fullmatch(r'\d+', season) or not re.fullmatch(r'[1-9]\d*', episode)
+            or not re.fullmatch(r'[0-9a-f]{32}', token)):
+        return False
+    consumed = 'sc.profile.browse.consumed.' + token
+    if window.getProperty(consumed):
+        return False
+    when, latest = current_visit(show.group(1))
+    if when and latest:
+        season, episode = latest.split('x')
+    target = urlunsplit(('', '', parts.path + '/' + str(int(season)), parts.query, ''))
+    window.setProperty(consumed, '1')
+    window.setProperty(SEASON_ENTRY_PROPERTY, json.dumps({
+        'parent': route, 'target': target, 'id': show.group(1), 'episode': episode,
+        'token': token, 'expires': (time.time() if now is None else now) + 30,
+    }))
+    return True
 
 
 def focus_request(route, episode):
@@ -271,7 +549,7 @@ def all_seasons(route):
 def request_focus(route, episode):
     import xbmcgui  # Imported only in Kodi; all routing decisions remain independently testable.
 
-    request = focus_request(route, episode)
+    request = current_focus(route, episode)
     if request:
         request["expires"] = time.time() + 15
         xbmcgui.Window(10000).setProperty(FOCUS_PROPERTY, json.dumps(request))

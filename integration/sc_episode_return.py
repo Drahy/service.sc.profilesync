@@ -33,16 +33,27 @@ def target(history, read_last, state):
             'resume_episode': str(int(episode)), 'navigation_restore': '1'}
 
 
+def recent_target(history, read_visit, state):
+    """List rank may be stale after a sync or a rewatch of the top show."""
+    visits = {}
+    for raw in history:
+        show = str(raw)
+        if show not in visits and re.fullmatch(r'[1-9][0-9]*', show):
+            visits[show] = read_visit(show)
+    ordered = sorted(visits, key=lambda show: visits[show][0], reverse=True)
+    return target(ordered, lambda show: visits[show][1], state)
+
+
 def load_target(state):
     """Read existing local/shared storage without resolving a stream or API call."""
     try:
-        from resources.lib.common.lists import List
         from resources.lib.common.storage import Storage
-        from resources.lib.common.resume_browse import most_recent_episode
+        from resources.lib.common.resume_browse import current_visit
         from resources.lib.gui.item import get_history_item_name
 
-        history = List(get_history_item_name('lasts')).get()
-        return target(history, lambda show: most_recent_episode(Storage('SCKODIItem-' + show).data), state)
+        history = Storage(get_history_item_name('lasts'))
+        history.load(force=True)
+        return recent_target(history.get('list') or [], current_visit, state)
     except Exception:
         return target([], lambda show: None, state)
 

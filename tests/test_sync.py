@@ -91,6 +91,35 @@ def replica(tmp_path, device, backend, rows=None, preferences=None, playing=None
     return worker, path, prefs
 
 
+def test_opt_in_webshare_round_trip_is_separate_and_an_older_bookmark_cannot_win(tmp_path):
+    backend = Backend()
+    a, _, _ = replica(tmp_path, DEVICE_A, backend, {"SCKODIItem-42": {"watched:1:2": 18}})
+    b, database_b, _ = replica(tmp_path, DEVICE_B, backend)
+    entry = dict(id='Abc1', name='Example.mkv', size=123, position=697.43, duration=8700.64,
+                 played=1792500000000, finished=False)
+    a.webshare = lambda: {'Abc1': entry}
+    a.sync()
+    uploaded = next(iter(backend.files.values()))
+    assert 'webshare|Abc1' not in json.loads(uploaded)['data']['records']
+    assert decode(uploaded)['records']['webshare|Abc1']['value'] == entry
+    b.sync()
+    assert 'webshare|Abc1' not in b.engine.records
+    assert b.engine.records[KEY]['value']['position'] == 18
+    b.webshare = lambda: {'Abc1': dict(entry, played=entry['played'] - 100, position=800)}
+    b.sync()
+    b.capture()
+    assert b.engine.records['webshare|Abc1']['value'] == entry
+    assert 'webshare' not in str(sqlite3.connect(database_b).execute('SELECT * FROM storage').fetchall())
+    later = dict(entry, played=entry['played'] + 100, position=0, finished=True)
+    b.webshare = lambda: {'Abc1': later}
+    b.sync()
+    a.sync()
+    assert a.engine.records['webshare|Abc1']['value'] == later
+    a.webshare = lambda: None
+    a.capture()
+    assert 'webshare|Abc1' not in a._visible_records(a.engine.records)
+
+
 def test_range_reset_sync_preserves_a_new_replay_and_removes_a_stale_offline_episode(tmp_path):
     backend = Backend()
     reset_at = 1792500000000

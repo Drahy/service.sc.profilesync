@@ -1,6 +1,6 @@
 # Stream Cinema integration
 
-These small patches apply to the reviewed local Stream Cinema 2.6.7.1+k19 build. They preserve the separate Stop, resume-completion, subtitle and quality-selection repairs already present in that build.
+These small patches apply to the reviewed local Stream Cinema integration; the offline history transforms were also checked against 2.6.10.3+k19. They preserve the separate Stop, resume-completion, subtitle and quality-selection repairs already present in that build.
 
 - Apply `storage.patch` and `lists.patch` within `resources/lib/common` with `git apply -p0`.
 - Copy `resources/lib/sc_bridge.py` from this repository to SC's `resources/lib/common/profile_sync.py`.
@@ -18,6 +18,12 @@ These small patches apply to the reviewed local Stream Cinema 2.6.7.1+k19 build.
   `resources/lib/common/last_seen.py` and `resources/lib/streamcinema.py`
   respectively, after applying the earlier progress and Last Seen patches.
   Restart Kodi to load the Stream Cinema changes with SC Profile Sync 0.1.7.
+- Apply `patch_parent_navigation.streamcinema`, `.kodiutils` and `.item` to the
+  corresponding installed files and copy `integration/sc_navigation.py` to
+  `resources/lib/services/navigation.py`. Opening a remembered episode first
+  adds the seasons folder to Kodi's navigation history; Back returns there once
+  without reopening the episode list. Restart Kodi so its navigation service
+  and the updated browsing bridge are loaded together.
 - Apply `patch_upnext_settings.settings` to the reviewed Stream Cinema settings.
   The shortcut opens Up Next's own settings and is hidden when it is unavailable.
 - Apply `patch_root_access.transform` to `resources/lib/streamcinema.py` after
@@ -26,11 +32,13 @@ These small patches apply to the reviewed local Stream Cinema 2.6.7.1+k19 build.
 - Apply `patch_history_cache.transform` after the history-title and unified-history
   integrations, then apply `patch_history_rate.transform` and copy the current
   `resources/lib/sc_browse.py` to SC's `resources/lib/common/resume_browse.py`.
-  Previously resolved metadata is reused without automatic expiry; titles and art
-  may therefore stay unchanged until the local metadata cache is cleared. A confirmed
-  service-wide error stops further detail requests for the current history view.
-  HTTP 429 pauses new local history lookups for at least one hour or the server's
-  longer Retry-After interval; this guard is per device, not account-wide.
+  Apply `patch_history_offline.transform` to `resources/lib/streamcinema.py` and
+  `patch_history_metadata.transform` to `resources/lib/services/player.py`.
+  Last Seen then uses saved details, local catalogue responses and already cached
+  Kodi artwork without making catalogue or image requests. Titles and artwork stay on each device and locally cached images are copied to a persistent
+  artwork folder. Entries without a saved title remain in history but stay hidden
+  until normal browsing or playback supplies their metadata. Opening a title still
+  uses its normal catalogue route.
 - Apply `patch_history_titles.transform` to the compatible installed
   `resources/lib/streamcinema.py`. Last Seen keeps each saved entry visible
   during catalogue errors when a locally cached title is available; unnamed
@@ -172,8 +180,11 @@ companion `patch_webshare_stop.transform` to SC `services/player.py` and
 `patch_safe_stop.transform` to the existing per-device `userdata/sc-safe-stop.py`.
 A matched companion episode requests a return before Stop cancels playback;
 the navigation service waits for playback and the window transition, verifies
-the user stayed in that results folder and selects the exact episode. Generic
-Webshare files without an SC identity do not invent a catalog or history entry.
+the user stayed in that results folder and selects the exact episode.
+Standalone files retain their Webshare identity. Install SC Profile Sync 0.1.11,
+the updated Webshare bridge and its `integration/patch_webshare_history.py` hook
+after the offline Last Seen integration. Enable Webshare synchronization locally
+on each participating device. The native bookmark remains the local fallback.
 Back up and hash-check device preimages and reload only when playback is idle.
 Kodi/addon updates can replace these local hooks, which must be reapplied only
 against compatible sources. Account settings remain device-local.
@@ -183,6 +194,6 @@ entered season and episode numbers with that show even if the catalog has no
 row for the episode. This does not create a Stream Cinema catalog entry: the
 return first opens the season; if its row is missing, it returns to the original
 Webshare results and selects the played file when it is still available. A
-generic filename search without that identity has no SC history or matched
+generic filename search without that identity has no matched catalogue
 episode return. Playback of an absent catalog episode remains subject to
 provider availability and has not been established by the existing live tests.

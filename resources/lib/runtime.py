@@ -19,6 +19,7 @@ from .profile_backup import ProfileBackup
 from .worker import Worker
 from .schedule import Schedule
 from .subtitles import SubtitleService
+from .webshare_history import native
 
 
 def rpc(method, params=None):
@@ -199,6 +200,17 @@ class Runtime:
         token = str(time.time_ns())
         for namespace in namespaces:
             self.window.setProperty("sc.profile.sync." + namespace, token)
+        if any(name.startswith("SCKODIItem-") or name in ("lasts", "p-lasts") for name in namespaces):
+            self.window.setProperty("sc.profile.sync.episodes", token)
+
+    def webshare_bookmarks(self):
+        if xbmcaddon.Addon("service.sc.profilesync").getSetting("sync_webshare") != "true":
+            return None
+        if self.get_sc_setting("parental.control.enabled") == "true":
+            return None
+        if xbmc.Player().isPlaying():
+            return {}
+        return native(xbmcvfs.translatePath("special://database/"))
 
     def status(self, value):
         write(self.directory / "status.json", value)
@@ -236,6 +248,7 @@ class Runtime:
             status=self.status,
             check_running=self.monitor.check_running,
             native_settings=self.capture_native_settings,
+            webshare=self.webshare_bookmarks,
         )
         schedule = Schedule()
         subtitles = SubtitleService(

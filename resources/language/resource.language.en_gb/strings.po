@@ -71,3 +71,7 @@ msgstr ""
 msgctxt "#30016"
 msgid "Viewing history was not changed. Please try again."
 msgstr ""
+
+msgctxt "#30017"
+msgid "Sync standalone Webshare history through private Kra storage"
+msgstr ""

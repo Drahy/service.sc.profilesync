@@ -5,6 +5,15 @@ import pytest
 from resources.lib.sc_browse import all_seasons, combined_history_response, focus_request, history_response, last_seen_item, most_recent_episode
 
 
+def test_standalone_file_is_sorted_and_paged_in_the_same_list():
+    opts = dict(webshare={'abc': {'played': 1800000000000, 'name': 'demo.mkv'}},
+                size=1, titles={'lastf': {'3': 'Movie'}})
+    args = ([('lastf', ['3'])], lambda route: {}, lambda ident: {}, 'Last Seen', 'Next')
+    first = combined_history_response(*args, **opts)['menu']
+    assert first[0]['type'] == 'webshare-history' and first[1]['page'] == '1'
+    assert combined_history_response(*args, page=1, **opts)['menu'][0]['id'] == '3'
+
+
 def test_combined_history_orders_categories_and_preserves_membership():
     lists = [('lasts', ['1', '2']), ('lastf', ['3']), ('lastd', ['4'])]
     dates = {'1': {'last_played:1:2': '2026-01-01 12:00:00'},
@@ -117,11 +126,12 @@ def test_item_not_found_does_not_suppress_remaining_history_requests():
 def test_last_seen_opens_the_exact_shared_season_without_starting_video():
     original = {"type": "dir", "url": "/FGet/42?dub=1", "id": "42", "title": "Show"}
     item = last_seen_item(original, lambda show: "9x3" if show == "42" else None)
-    assert item["url"] == "/FGet/42/9?dub=1"
+    assert item["url"] == "/FGet/42?dub=1"
+    assert item["resume_season"] == "9"
     assert item["resume_episode"] == "3"
     assert item["resume_seasons"] == original["url"]
     assert "resume_episode" not in original
-    assert focus_request(item["url"], item["resume_episode"]) == {"route": "/FGet/42/9", "item": "/Play/42/9/3"}
+    assert focus_request("/FGet/42/9", item["resume_episode"]) == {"route": "/FGet/42/9", "item": "/Play/42/9/3"}
 
 
 def test_latest_started_episode_wins_without_changing_completed_pointer():
@@ -131,7 +141,8 @@ def test_latest_started_episode_wins_without_changing_completed_pointer():
     assert most_recent_episode(history) == '5x2'
     assert history == original
     item = last_seen_item({'type':'dir','url':'/FGet/42'}, lambda _:most_recent_episode(history))
-    assert item['url'] == '/FGet/42/5'
+    assert item['url'] == '/FGet/42'
+    assert item['resume_season'] == '5'
     assert item['resume_episode'] == '2'
 
 
@@ -151,7 +162,8 @@ def test_movies_unknown_history_and_season_entries_stay_unchanged():
 
 def test_specials_and_all_seasons_remain_available():
     item = last_seen_item({"type": "dir", "url": "/FGet/42"}, lambda show: "0x2")
-    assert item["url"] == "/FGet/42/0"
+    assert item["url"] == "/FGet/42"
+    assert item["resume_season"] == "0"
     assert all_seasons("/FGet/42/0?dub=1") == "/FGet/42?dub=1"
 
 

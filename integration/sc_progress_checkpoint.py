@@ -2,6 +2,7 @@
 import math
 import threading
 import time
+from datetime import datetime
 
 
 class ProgressCheckpoint:
@@ -26,7 +27,17 @@ class ProgressCheckpoint:
             now = self.clock()
             if self.closed or (not force and self.last_save is not None and now - self.last_save < self.interval):
                 return False
-            self.movie.set_watched(position)
+            # SC can supply valid episode ids without Last Seen list metadata.
+            # Save the visit and its bookmark together, including on a rewatch.
+            season = getattr(self.movie, 'series', None)
+            episode = getattr(self.movie, 'episode', None)
+            if (str(season).isdigit() and str(episode).isdigit() and int(episode) > 0
+                    and hasattr(self.movie, 'update')):
+                suffix = ':%s:%s' % (season, episode)
+                self.movie.update({'watched' + suffix: position,
+                                   'last_played' + suffix: datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+            else:
+                self.movie.set_watched(position)
             self.last_save = now
             return True
 

@@ -385,6 +385,45 @@ def test_own_playback_tracks_episode_changes(environment):
     assert env.module.route_args(worker.state["checkpoint"]["folder"])["url"] == "/Catalogue/123/37"
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_late_import_updates_only_untouched_automatic_selection(environment, monkeypatch, moved):
+    env = environment
+    latest = {'id': '123', 'url': '/FGet/123/36', 'resume_episode': '8', 'navigation_restore': '1'}
+    monkeypatch.setattr(sc_episode_return, 'load_target', lambda state: dict(latest))
+    env.context.folder = ''
+    env.context.window = 10000
+    worker = env.make()
+    env.context.now = 4
+    worker.restore()
+    env.context.window = 10025
+    env.context.folder = env.module.restoring_uri(worker.state['checkpoint']['folder'])
+    worker.restore()
+    assert env.control.selected == 2
+    if moved:
+        env.context.key = uri('/Play/123/36/7')
+    latest.update(url='/FGet/123/37', resume_episode='2')
+    env.context.properties['sc.profile.sync.episodes'] = 'updated'
+    assert worker._after_import() is (not moved)
+    assert len(env.context.commands) == (1 if moved else 2)
+    if not moved:
+        assert worker.state['checkpoint']['item'] == '/Play/123/37/2'
+        assert 'PlayMedia' not in env.context.commands[-1]
+
+
+def test_replayed_resume_link_refreshes_only_the_same_season(monkeypatch):
+    monkeypatch.setattr(sc_browse, 'current_visit', lambda show: (77, '2x7'))
+    assert sc_browse.current_focus('/FGet/42/2', '3')['item'] == '/Play/42/2/7'
+    assert sc_browse.current_focus('/FGet/42/1', '3')['item'] == '/Play/42/1/3'
+    monkeypatch.setattr(sc_browse, 'current_visit', lambda show: (0, '2x1'))
+    assert sc_browse.current_focus('/FGet/42/2', '3')['item'] == '/Play/42/2/3'
+
+
+def test_fresh_visit_beats_rank_and_higher_episode():
+    visits = {'1': (8, '4x14'), '2': (9, '2x3')}
+    target = sc_episode_return.recent_target(['1', '2'], visits.get, {})
+    assert target['id'] == '2' and target['resume_episode'] == '3'
+
+
 @pytest.mark.parametrize("still_playing", [False, True])
 def test_return_to_episode_list_after_automatic_playback(environment, still_playing):
     env = environment
@@ -522,6 +561,50 @@ def test_last_seen_focus_uses_exact_episode_and_preserves_parent_offset(environm
     assert env.control.selected == 2
     assert not env.context.commands
     assert sc_browse.FOCUS_PROPERTY not in env.context.properties
+
+
+def test_last_seen_creates_parent_once_and_focuses_season(environment):
+    env = environment
+    worker = env.make()
+    token = 'a' * 32
+    window = sys.modules['xbmcgui'].Window(10000)
+    args = {'resume_season': '36', 'resume_episode': '8', 'resume_token': token}
+    assert sc_browse.request_season_entry('/FGet/123', args, window, now=env.context.now)
+    env.context.folder = uri('/FGet/123', **args)
+    assert worker.season_entry_requested()
+    assert len(env.context.commands) == 1
+    assert 'Container.Update(' in env.context.commands[0]
+    assert sc_browse.SEASON_ENTRY_PROPERTY not in env.context.properties
+    # Returning to exactly the same parent must not send Kodi back to the episode.
+    assert not sc_browse.request_season_entry('/FGet/123', args, window, now=env.context.now)
+    assert not worker.season_entry_requested()
+    assert len(env.context.commands) == 1
+
+
+def test_season_entry_waits_for_matching_parent_and_cancels_on_playback(environment):
+    env = environment
+    worker = env.make()
+    token = 'b' * 32
+    window = sys.modules['xbmcgui'].Window(10000)
+    args = {'resume_season': '0', 'resume_episode': '2', 'resume_token': token}
+    assert sc_browse.request_season_entry('/FGet/123', args, window, now=env.context.now)
+    assert worker.season_entry_requested()
+    assert not env.context.commands
+    env.player.isPlayback = lambda: True
+    assert not worker.season_entry_requested()
+    assert sc_browse.SEASON_ENTRY_PROPERTY not in env.context.properties
+
+
+def test_season_entry_cancels_if_user_leaves_before_transition(environment):
+    env = environment
+    worker = env.make()
+    window = sys.modules['xbmcgui'].Window(10000)
+    args = {'resume_season': '2', 'resume_episode': '3', 'resume_token': 'c' * 32}
+    assert sc_browse.request_season_entry('/FGet/123', args, window, now=env.context.now)
+    env.context.now += 4
+    assert not worker.season_entry_requested()
+    assert not env.context.commands
+    assert sc_browse.SEASON_ENTRY_PROPERTY not in env.context.properties
 
 
 def test_focus_never_navigates_to_another_folder_or_starts_playback(environment):

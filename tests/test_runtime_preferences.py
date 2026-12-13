@@ -56,7 +56,9 @@ def runtime(monkeypatch, tmp_path):
             LOGINFO=1,
         ),
     )
-    monkeypatch.setitem(sys.modules, "xbmcgui", SimpleNamespace())
+    window = SimpleNamespace(clearProperty=lambda key: None, setProperty=lambda key, value: None)
+    monkeypatch.setitem(sys.modules, "xbmcgui", SimpleNamespace(Window=lambda _: window))
+    monkeypatch.delitem(sys.modules, "resources.lib.lifecycle", raising=False)
     monkeypatch.setitem(sys.modules, "xbmcvfs", SimpleNamespace())
     monkeypatch.delitem(sys.modules, "resources.lib.runtime", raising=False)
     module = importlib.import_module("resources.lib.runtime")

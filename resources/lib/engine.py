@@ -7,6 +7,7 @@ import time
 from .policy import SKIN_KEY, is_skin_fallback, shared_setting
 from .profile import timestamp
 from .season_reset import MARKER, affected_season
+from .webshare_history import IDENT, valid_entry
 
 SCHEMA = 1
 MAX_BYTES = 4 * 1024 * 1024
@@ -21,6 +22,8 @@ def valid_key(key):
     if not isinstance(key, str) or len(key) > 300:
         return False
     parts = key.split("|")
+    if parts[0] == "webshare":
+        return len(parts) == 2 and bool(IDENT.fullmatch(parts[1]))
     if parts[0] == "history":
         return len(parts) == 4 and all(p.isdigit() or p == "-" for p in parts[1:])
     if parts[0] in ("current", "next", "language"):
@@ -52,6 +55,8 @@ def valid_record(key, record):
     ):
         return False
     value = record["value"]
+    if key.startswith("webshare|"):
+        return valid_entry(key[9:], value) and v[0] == value["played"]
     if MARKER.fullmatch(key):
         return value is None
     if value is None:
@@ -87,7 +92,13 @@ def valid_record(key, record):
 def encode(device, generation, records):
     if not all(valid_record(k, v) for k, v in records.items()):
         raise ValueError("Invalid profile record")
-    data = {"schema": SCHEMA, "device": device, "generation": generation, "records": records}
+    # Older readers validate every key in records. Keep opt-in data in a
+    # separate checksummed section so they can still process the base profile.
+    files = {k: v for k, v in records.items() if k.startswith("webshare|")}
+    data = {"schema": SCHEMA, "device": device, "generation": generation,
+            "records": {k: v for k, v in records.items() if k not in files}}
+    if files:
+        data["webshare"] = files
     wrapper = {"data": data, "sha256": hashlib.sha256(canonical(data)).hexdigest()}
     result = canonical(wrapper)
     if len(result) > MAX_BYTES:
@@ -111,6 +122,12 @@ def decode(raw):
         or len(data["records"]) > MAX_RECORDS
     ):
         raise ValueError("Invalid profile envelope")
+    files = data.get("webshare", {})
+    if (not isinstance(files, dict) or len(files) + len(data["records"]) > MAX_RECORDS
+            or any(not k.startswith("webshare|") for k in files)
+            or any(k.startswith("webshare|") for k in data["records"])):
+        raise ValueError("Invalid Webshare history section")
+    data["records"].update(files)
     if not all(valid_record(k, v) for k, v in data["records"].items()):
         raise ValueError("Invalid profile record")
     return data
@@ -127,7 +144,7 @@ def reset_ranges(records):
 
 def reset_boundary(key, value, ranges):
     kind, show, *episode = key.split("|")
-    if show not in ranges or value is None:
+    if kind == "webshare" or show not in ranges or value is None:
         return None
     if kind == "history" and len(episode) == 2 and all(part.isdigit() for part in episode):
         season = int(episode[0])

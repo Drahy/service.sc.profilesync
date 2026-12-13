@@ -74,3 +74,7 @@ msgstr "Vymazat historii"
 msgctxt "#30016"
 msgid "Viewing history was not changed. Please try again."
 msgstr "Historie sledování se nezměnila. Zkus to znovu."
+
+msgctxt "#30017"
+msgid "Sync standalone Webshare history through private Kra storage"
+msgstr "Synchronizovat historii samostatných souborů Webshare přes soukromé úložiště Kra"

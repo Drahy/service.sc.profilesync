@@ -4,6 +4,14 @@ from integration.sc_progress_checkpoint import ProgressCheckpoint
 from integration.patch_progress_checkpoint import transform
 
 
+def test_checkpoint_timestamps_the_actual_episode_without_changing_last_completed():
+    values = {'last_ep': '2x6'}
+    movie = SimpleNamespace(series=2, episode=7, update=values.update)
+    assert ProgressCheckpoint(movie).save(1197, 2601, 25)
+    assert values['last_ep'] == '2x6' and values['watched:2:7'] == 1197
+    assert values['last_played:2:7']
+
+
 def test_checkpoints_are_local_periodic_and_honor_seeks_and_pause():
     clock = [0]
     positions = []

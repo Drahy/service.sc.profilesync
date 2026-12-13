@@ -136,6 +136,8 @@ class NavigationRecovery:
         self.webshare_fallback_active = False
         self.playback_origin = None
         self.force_entry = False
+        self.sync_guard = None
+        self.sync_revision = self._revision()
         self.wake_serial = getattr(monitor, 'navigation_wake', 0)
         self.sleeping = monitor.is_DPMS or monitor.is_screensaver
         self.last_tick = time.time()
@@ -147,6 +149,43 @@ class NavigationRecovery:
         return {'folder': canonical_uri(episode_return.folder_uri(target)),
                 'item': '/Play/%s/%s/%s' % (target['id'], target['url'].rsplit('/', 1)[-1], target['resume_episode']),
                 'control': previous.get('control', 50), 'active': True}
+
+    @staticmethod
+    def _revision():
+        return xbmcgui.Window(10000).getProperty('sc.profile.sync.episodes')
+
+    def _after_import(self):
+        """Correct an early startup choice only while it is still untouched."""
+        if not self.sync_guard:
+            return False
+        folder, item, deadline = self.sync_guard
+        if (time.monotonic() > deadline or self.player.isPlayback()
+                or xbmcgui.getCurrentWindowId() != VIDEO_WINDOW):
+            self.sync_guard = None
+            return False
+        if gui_condition('Container.IsUpdating') or gui_condition('System.HasModalDialog'):
+            return False
+        labels = gui_labels('Container.FolderPath', 'ListItem.FileNameAndPath')
+        if (safe_folder(labels['Container.FolderPath']) != folder
+                or item_key(labels['ListItem.FileNameAndPath']) != item):
+            self.sync_guard = None
+            return False
+        revision = self._revision()
+        if not revision or revision == self.sync_revision:
+            return False
+        self.sync_revision = revision
+        target = episode_return.load_target(self.state)
+        if not target:
+            return False
+        updated = self._target_checkpoint(target)
+        if updated['item'] == item:
+            return False
+        self.sync_guard = None
+        self.state['checkpoint'] = updated
+        self.pending, self.issued, self.force_entry = True, False, True
+        self.started = time.monotonic() - self.START_DELAY
+        self.restore()
+        return True
 
     def _read(self):
         try:
@@ -189,6 +228,8 @@ class NavigationRecovery:
         self.wake_serial, self.sleeping, self.last_tick = serial, sleeping, now
         if not woke or sleeping:
             return
+        self.sync_guard = None
+        self.sync_revision = self._revision()
         xbmcgui.Window(10000).clearProperty(episode_return.INSIDE_PROPERTY)
         if self.player.isPlayback():
             return
@@ -403,6 +444,8 @@ class NavigationRecovery:
             home.clearProperty(episode_return.REQUEST_PROPERTY)
             return False
         home.clearProperty(episode_return.REQUEST_PROPERTY)
+        self.sync_guard = None
+        self.sync_revision = self._revision()
         self.state['checkpoint'] = self._target_checkpoint(target)
         self.webshare_origin = folder if webshare_return else None
         selected = data.get('selected_item', '')
@@ -482,6 +525,12 @@ class NavigationRecovery:
                     or (not self.force_entry and current and route_args(current).get('url', '/') != '/')):
                 self._finish_restore()
                 return
+            if not self.webshare_origin and route_args(checkpoint['folder']).get('resume_episode'):
+                # The first network import may complete during the startup delay.
+                self.sync_revision = self._revision()
+                latest = episode_return.load_target(self.state)
+                if latest:
+                    checkpoint = self.state['checkpoint'] = self._target_checkpoint(latest)
             self.state['session']['restoring'] = True
             self._save()
             self.issued = True
@@ -539,6 +588,9 @@ class NavigationRecovery:
         if position is not None:
             window.setFocusId(identifier)
             control.selectItem(position)
+            xbmcgui.Window(10000).clearProperty(resume_browse.FOCUS_PROPERTY)
+            if not self.webshare_origin and route_args(checkpoint['folder']).get('resume_episode'):
+                self.sync_guard = (checkpoint['folder'], checkpoint['item'], now + 90)
         elif self.retry_in_flight:
             return
         elif self.webshare_fallback:
@@ -574,16 +626,53 @@ class NavigationRecovery:
                 break
         self._finish_restore()
 
+    def season_entry_requested(self):
+        home = xbmcgui.Window(10000)
+        raw = home.getProperty(resume_browse.SEASON_ENTRY_PROPERTY)
+        if not raw:
+            return False
+        try:
+            request = json.loads(raw)
+            focus = resume_browse.focus_request(request['target'], request['episode'])
+            parent = resume_browse.all_seasons(request['target'])
+            if (not focus or parent != request['parent']
+                    or focus['item'].split('/')[2] != request['id']
+                    or not re.fullmatch(r'[0-9a-f]{32}', request['token'])
+                    or float(request['expires']) < time.time()):
+                raise ValueError('Invalid season entry')
+        except (KeyError, TypeError, ValueError):
+            home.clearProperty(resume_browse.SEASON_ENTRY_PROPERTY)
+            return False
+        if self.player.isPlayback() or self.monitor.is_DPMS or self.monitor.is_screensaver:
+            home.clearProperty(resume_browse.SEASON_ENTRY_PROPERTY)
+            return False
+        current = route_args(gui_label('Container.FolderPath'))
+        if gui_condition('Container.IsUpdating'):
+            return True
+        if (xbmcgui.getCurrentWindowId() != VIDEO_WINDOW or current.get('url') != request['parent']
+                or current.get('resume_token') != request['token']):
+            # A user can immediately leave the folder before it finishes opening.
+            if time.time() > float(request['expires']) - 27:
+                home.clearProperty(resume_browse.SEASON_ENTRY_PROPERTY)
+                return False
+            return True
+        home.clearProperty(resume_browse.SEASON_ENTRY_PROPERTY)
+        target = {'id': request['id'], 'url': request['target'], 'resume_episode': request['episode']}
+        xbmc.executebuiltin('Container.Update("%s")' % episode_return.folder_uri(target))
+        return True
+
     def run(self):
         while not self.monitor.abortRequested():
             try:
                 self.lifecycle()
                 if self.entry_requested():
                     pass
-                elif self.focus_requested():
+                elif self.season_entry_requested():
                     pass
                 elif self.pending:
                     self.restore()
+                elif self.focus_requested() or self._after_import():
+                    pass
                 else:
                     self.capture()
             except Exception:
