@@ -1,4 +1,5 @@
 import io
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -44,8 +45,8 @@ def setup(*, state=None, alternate_rate=4_000_000, wrong_bytes=False, wrong_rang
     secondary = SimpleNamespace(session_id='alternate')
     manager._sessions['primary'] = primary
     entry = SimpleNamespace(server=server_choice, ident='fixture-item', lock=threading.Lock())
-    observed = SimpleNamespace(state=(True, 3) if state is None else state, opened=[],
-                               resolved=[], responses=[], messages=[])
+    observed = SimpleNamespace(state=(True, 3, 0) if state is None else state, opened=[],
+                               resolved=[], responses=[], messages=[], remembered=[], clock=clock)
 
     class BaseHandler:
         path, command = '/stream/primary', 'GET'
@@ -75,7 +76,8 @@ def setup(*, state=None, alternate_rate=4_000_000, wrong_bytes=False, wrong_rang
 
     install = SimpleNamespace(RequestHandlerClass=BaseHandler)
     failover.install_server_failover(install, lambda: 'fixture-token', observed.messages.append,
-                                     lambda handle: observed.state, lambda: clock.t)
+                                     lambda handle: observed.state, lambda: clock.t,
+                                     lambda old, new: observed.remembered.append((old, new)))
     observed.messages.clear()
     handler = install.RequestHandlerClass()
     headers = {'Range': f'bytes={START}-{END}'}
@@ -131,17 +133,79 @@ def test_rejected_alternate_never_replaces_primary(bad):
 def test_pausing_or_seeking_clears_buffering_samples():
     handler, manager, primary, _, _, log, headers = setup()
     response = handler._open_upstream_with_fallback(primary, headers)
-    for _ in range(6):
+    for _ in range(4):
         assert response.read(CHUNK)
     log.state = None
     assert response.read(CHUNK)
-    log.state = True, 3
-    for _ in range(4):
+    log.state = True, 3, 0
+    for _ in range(2):
         assert response.read(CHUNK)
     assert not log.resolved and manager._sessions == {'primary': primary}
-    log.state = False, 3
+    log.state = False, 3, 80
     assert response.read(CHUNK)
     response.close()
+
+
+def test_two_brief_stalls_fifteen_seconds_apart_trigger_one_probe():
+    handler, _, primary, _, _, log, headers = setup(state=(True, 3, None))
+    with handler._open_upstream_with_fallback(primary, headers) as response:
+        for _ in range(3):
+            response.read(CHUNK)
+        log.state = False, 3, 30
+        for _ in range(7):
+            response.read(CHUNK)
+        assert not log.resolved
+        log.state = True, 3, None
+        response.read(CHUNK)
+        assert len(log.resolved) == 1
+
+
+@pytest.mark.parametrize(('duration', 'fill', 'expected'), [
+    (3, 3, True), (3, 80, False), (3, None, False), (400, 0, False),
+])
+def test_low_cache_requires_sustained_inadequate_throughput(duration, fill, expected):
+    handler, _, primary, _, _, log, headers = setup(state=(False, duration, fill))
+    with handler._open_upstream_with_fallback(primary, headers) as response:
+        for _ in range(4):
+            response.read(CHUNK)
+        assert not log.resolved
+        response.read(CHUNK)
+        assert bool(log.resolved) is expected
+
+
+@pytest.mark.parametrize('outcome', ['stable', 'paused', 'stalled', 'low', 'expired', 'replaced'])
+def test_only_confirmed_recovery_is_remembered(outcome):
+    handler, manager, primary, _, _, log, headers = setup(server_choice='b01')
+    with handler._open_upstream_with_fallback(primary, headers) as response:
+        for _ in range(5):
+            response.read(CHUNK)
+        assert len(log.resolved) == 1 and not log.remembered
+        response.read(failover.PROBE_BYTES)
+        log.state = False, 3, 60
+        log.clock.t += 2
+        response.read(CHUNK)
+        assert not log.remembered
+        if outcome == 'replaced':
+            manager._sessions['primary'] = primary
+        log.state = {'paused': None, 'stalled': (True, 3, 50),
+                     'low': (False, 3, 3)}.get(outcome, log.state)
+        log.clock.t += 50 if outcome == 'expired' else 6
+        response.read(CHUNK)
+        log.clock.t += 6
+        response.read(CHUNK)
+        assert log.remembered == ([('b01', 'l01')] if outcome == 'stable' else [])
+
+
+def test_newer_selection_and_speed_test_timestamp_are_preserved(monkeypatch):
+    key = 'stream.adv.speedtest.best_server'
+    settings = {key: 'custom', 'stream.adv.speedtest.last': '123'}
+    addon = SimpleNamespace(getSetting=settings.get, setSetting=settings.__setitem__)
+    monkeypatch.setitem(sys.modules, 'xbmcaddon', SimpleNamespace(Addon=lambda name: addon))
+    assert not failover.remember_server('l01', 'b01')
+    assert settings[key] == 'custom'
+    settings[key] = 'l01'
+    assert failover.remember_server('l01', 'b01')
+    assert settings == {key: 'b01', 'stream.adv.speedtest.last': '123'}
 
 
 @pytest.mark.parametrize(('command', 'path', 'server'), [

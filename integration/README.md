@@ -138,16 +138,45 @@ On the reviewed SC Helper 1.22.1 Kodi build, check and apply
 `server_failover.py`. Install the wrapper between wake recovery and Stop
 cancellation. Restart the helper after playback has stopped.
 
-When Kodi reports sustained buffering of a registered `b01` or `l01` stream,
-the helper tries the other server once per playback handle. It resolves the
-original file with the active account and checks the byte range, complete file
-size, overlap with bytes already delivered and the alternate transfer rate.
-Only then does it continue the same response from the next byte. Failed probes
-leave the original stream available. The switch is local to the current file
-and does not change the stored server preference. Pausing, seeking, reaching
-the end of an episode, and Webshare playback stay on their normal paths.
+After a six-second startup allowance, SC Helper samples an eligible `b01` or
+`l01` transfer at most once per second. It reacts to three buffering samples
+in 35 seconds, two at least five seconds apart within that window, or a read
+interruption during buffering. It also checks for at least four seconds of
+cache fill at or below 3% with throughput below 85% of the average file rate.
+Pausing and seeking clear the samples. The last 15 seconds and Webshare
+playback are excluded.
+
+The helper tries the other server once per playback handle. It resolves the
+original file with the active account, checks the exact range and file size,
+compares the last 4096 bytes and requires a probe rate at least 15% above
+the average file rate. Only then does it continue from the next byte. Failed
+probes leave the original stream available. If healthy playback with at least
+20% cache fill lasts five seconds within the first 45 seconds after a switch,
+the helper updates the local Stream Cinema server preference only if it still
+names the previous server. The next scheduled speed test can select a new one.
 
 Isolated tests on both reviewed platform cores cover active-session retention and local 404 recovery for GET ranges and cached HEAD, including cancellation during a pending refresh. They use a loopback fixture and fake account tokens, without changing viewing history or contacting the provider.
+
+## Refresh the picture on affected Sony episode starts
+
+On the affected Sony Android TV only, copy `sc_sony_playback.py` to the
+SC Helper 1.22.1 root as `sony_playback.py` and apply
+`sc-helper-sony-playback.patch` to `service.py`. Back up the helper first.
+Restart it after playback stops. The SC Profile Sync ZIP is unchanged.
+
+The same startup corruption was observed with a reused decoder after Up Next
+and a newly created decoder on a manual start. Kodi still reported normal
+frame delivery. The optional AV-start listener therefore matches the affected
+format, without trying to detect damaged pixels. It requires a Stream Cinema
+helper session, a seekable episode and Android MediaCodec Surface decoding
+of progressive 1080p H.264 at 25 frames per second.
+
+Once playback advances, the listener requests a single accurate seek to the
+running clock to flush the decoder. A brief pause can occur. The check runs
+only at AV start for up to 2.4 seconds, within the first four seconds of the
+episode. It abandons the request on pause, a recent seek, changed session,
+ongoing buffering or a later resume. It does not read logs, save URLs or
+poll between starts. Hardware decoding and other formats stay unchanged.
 
 ## Optional Amber shutdown guards
 

@@ -1,0 +1,12 @@
+diff --git a/service.py b/service.py
+--- a/service.py
++++ b/service.py
+@@ -91,6 +91,8 @@ def main():
+         xbmc.log('[service.sc.helper] Started on port {0}'.format(port), xbmc.LOGINFO)
+         monitor = xbmc.Monitor()
+         try:
++            from sony_playback import listen
++            sony_listener = listen(monitor, port)
+             monitor.waitForAbort()
+         finally:
+             try:
