@@ -171,12 +171,15 @@ format, without trying to detect damaged pixels. It requires a Stream Cinema
 helper session, a seekable episode and Android MediaCodec Surface decoding
 of progressive 1080p H.264 at 25 frames per second.
 
-Once playback advances, the listener requests a single accurate seek to the
-running clock to flush the decoder. A brief pause can occur. The check runs
-only at AV start for up to 2.4 seconds, within the first four seconds of the
-episode. It abandons the request on pause, a recent seek, changed session,
-ongoing buffering or a later resume. It does not read logs, save URLs or
-poll between starts. Hardware decoding and other formats stay unchanged.
+Seeking on the first frames could leave the picture corrupted after an
+automatic transition even though Android confirmed a decoder flush. The
+listener accepts starts in the first four seconds and waits until at least
+second four, with two seconds of advancing video and at least 5% cache fill.
+It then requests one accurate seek to the current clock. A short pause and
+the seek bar can appear. A pause, a seek, a clock jump, a changed session or
+a later resume cancels the request. The check expires after ten seconds even
+if playback stalls. It does not read logs, save URLs or poll between starts.
+Hardware decoding and other formats stay unchanged.
 
 ## Optional Amber shutdown guards
 

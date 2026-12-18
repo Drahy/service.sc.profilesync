@@ -6,6 +6,12 @@ from urllib.parse import urlsplit
 
 _BLOCKED = ('Player.Paused | Player.Seeking | Player.HasPerformedSeek(5) | '
             'Player.Forwarding | Player.Rewinding | Player.IsTempo')
+_POLL = .25
+_START_LIMIT = 4
+_REFRESH_AFTER = 4
+_DEADLINE = 10
+_STABLE_SECONDS = 2
+_MIN_CACHE = 5
 _PROPERTIES = json.dumps({
     'jsonrpc': '2.0', 'id': 1, 'method': 'Player.GetProperties',
     'params': {'playerid': 1, 'properties': ['canseek', 'speed', 'currentvideostream']},
@@ -34,24 +40,46 @@ def _matches(player, handle, port):
 
 
 def refresh(player, monitor, kodi, port, session):
-    """Re-seek once at the running clock on manual and sequential starts."""
+    """Wait for real playback before a single seek to the running clock."""
     handle = session()
     if handle == player.last_handle or not _matches(player, handle, port):
         return False
     player.last_handle = handle  # Also guard against callbacks during seek.
-    for _ in range(12):
-        if (monitor.waitForAbort(.2) or handle != session() or not _matches(player, handle, port)
-                or kodi.getCondVisibility(_BLOCKED) or player.getTime() > 4):
+    previous = player.getTime()
+    if not 0 <= previous <= _START_LIMIT or kodi.getCondVisibility(_BLOCKED):
+        return False
+    advanced = 0.
+    checked = False
+    # A seek on the first frames can land back at the initial access point.
+    # Count video progress, so a stalled clock cannot satisfy the wait.
+    for _ in range(int(_DEADLINE / _POLL)):
+        if (monitor.waitForAbort(_POLL) or handle != session() or not _matches(player, handle, port)
+                or kodi.getCondVisibility(_BLOCKED)):
             return False
-        if player.getTime() < .25 or kodi.getCondVisibility('Player.Caching'):
+        position = player.getTime()
+        delta, previous = position - previous, position
+        if position > _DEADLINE or delta < -.25 or delta > 1.5:
+            return False
+        if delta <= 0 or kodi.getCondVisibility('Player.Caching'):
+            advanced = 0.
+            continue
+        if not checked and position >= .25:
+            if not _affected(kodi):
+                return False
+            checked = True
+        advanced += min(delta, 2 * _POLL)
+        if position < _REFRESH_AFTER or advanced < _STABLE_SECONDS:
+            continue
+        fill = kodi.getInfoLabel('Player.CacheLevel').strip().rstrip('%')
+        if not fill.isdecimal() or int(fill) < _MIN_CACHE:
             continue
         if (not _affected(kodi) or monitor.abortRequested()
                 or handle != session() or not _matches(player, handle, port)
                 or kodi.getCondVisibility(_BLOCKED + ' | Player.Caching')):
             return False
-        position = player.getTime()
-        if .25 <= position <= 4:
-            player.seekTime(position)
+        current = player.getTime()
+        if position <= current <= min(position + .5, _DEADLINE):
+            player.seekTime(current)
             return True
         return False
     return False
