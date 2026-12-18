@@ -157,29 +157,34 @@ names the previous server. The next scheduled speed test can select a new one.
 
 Isolated tests on both reviewed platform cores cover active-session retention and local 404 recovery for GET ranges and cached HEAD, including cancellation during a pending refresh. They use a loopback fixture and fake account tokens, without changing viewing history or contacting the provider.
 
-## Refresh the picture on affected Sony episode starts
+## Correct broken H.264 field references on Sony
 
-On the affected Sony Android TV only, copy `sc_sony_playback.py` to the
-SC Helper 1.22.1 root as `sony_playback.py` and apply
-`sc-helper-sony-playback.patch` to `service.py`. Back up the helper first.
-Restart it after playback stops. The SC Profile Sync ZIP is unchanged.
+On the affected Sony Android TV, stop Kodi and back up SC Helper 1.22.1.
+Install the Kra failover integration above first. When upgrading the previous
+Sony workaround, remove `from sony_playback import listen` and
+`sony_listener = listen(monitor, port)` from `service.py`. Keep the monitor
+and its wait intact. Check and apply `sc-helper-sony-playback.patch` in the
+helper root, then copy `sc_sony_playback.py` there as `sony_playback.py`.
+Restart Kodi. To roll back, restore both files together while Kodi is closed.
+This optional helper change is separate from the SC Profile Sync ZIP.
 
-The same startup corruption was observed with a reused decoder after Up Next
-and a newly created decoder on a manual start. Kodi still reported normal
-frame delivery. The optional AV-start listener therefore matches the affected
-format, without trying to detect damaged pixels. It requires a Stream Cinema
-helper session, a seekable episode and Android MediaCodec Surface decoding
-of progressive 1080p H.264 at 25 frames per second.
+Some 1080-line recordings contain pairs of H.264 fields even when Kodi
+reports progressive video. After four or five re-encoded frames, the first
+weighted B picture tries to release two fields from before the recording
+started. This can leave stale pictures in the hardware decoder during both
+manual playback and Up Next. A delayed seek used to interrupt playback and
+show the timeline. The helper now corrects the two reference numbers in
+memory before the decoder receives them. It keeps every picture, timestamp,
+audio packet and byte position. Kodi and Amber handle manual seeks as usual.
 
-Seeking on the first frames could leave the picture corrupted after an
-automatic transition even though Android confirmed a decoder flush. The
-listener accepts starts in the first four seconds and waits until at least
-second four, with two seconds of advancing video and at least 5% cache fill.
-It then requests one accurate seek to the current clock. A short pause and
-the seek bar can appear. A pause, a seek, a clock jump, a changed session or
-a later resume cancels the request. The check expires after ten seconds even
-if playback stalls. It does not read logs, save URLs or poll between starts.
-Hardware decoding and other formats stay unchanged.
+Only the active Stream Cinema proxy session is eligible. The reader checks
+the initial Matroska header and inspects a bounded prefix only for the known
+AVC configuration. It requires matching parameter sets, field pairs, frame
+numbers and reference commands. Unrecognized or incomplete openings pass
+through unchanged. The session remembers the original and corrected bytes
+for overlapping reads. Server failover still compares the original data.
+The helper does not save media or change the source file, acceleration,
+resume position or skin. Network stalls remain a separate issue.
 
 ## Optional Amber shutdown guards
 

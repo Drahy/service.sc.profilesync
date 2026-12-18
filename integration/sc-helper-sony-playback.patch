@@ -1,12 +1,12 @@
 diff --git a/service.py b/service.py
 --- a/service.py
 +++ b/service.py
-@@ -91,6 +91,8 @@ def main():
-         xbmc.log('[service.sc.helper] Started on port {0}'.format(port), xbmc.LOGINFO)
-         monitor = xbmc.Monitor()
-         try:
-+            from sony_playback import listen
-+            sony_listener = listen(monitor, port)
-             monitor.waitForAbort()
-         finally:
-             try:
+@@ -78,6 +78,8 @@ def main():
+     install_wake_streams(server, current_account_token, _log_head)
+     from server_failover import install_server_failover
+     install_server_failover(server, current_account_token, _log_head)
++    from sony_playback import install_sony_playback
++    install_sony_playback(server, _log_head)
+     from cancel_reads import install_cancel_reads
+     install_cancel_reads(server, _log_head)
+     from webshare_proxy import install_webshare_proxy
