@@ -46,7 +46,8 @@ def setup(*, state=None, alternate_rate=4_000_000, wrong_bytes=False, wrong_rang
     manager._sessions['primary'] = primary
     entry = SimpleNamespace(server=server_choice, ident='fixture-item', lock=threading.Lock())
     observed = SimpleNamespace(state=(True, 3, 0) if state is None else state, opened=[],
-                               resolved=[], responses=[], messages=[], remembered=[], clock=clock)
+                               resolved=[], responses=[], messages=[], remembered=[], clock=clock,
+                               alternate_rate=alternate_rate)
 
     class BaseHandler:
         path, command = '/stream/primary', 'GET'
@@ -64,9 +65,13 @@ def setup(*, state=None, alternate_rate=4_000_000, wrong_bytes=False, wrong_rang
             start, end = map(int, headers['Range'][6:].split('-'))
             on_read = lambda: setattr(self, '_sc_cancelled', True)
             if session is secondary:
+                if observed.alternate_rate is None:
+                    return None
+                if isinstance(observed.alternate_rate, Exception):
+                    raise observed.alternate_rate
                 if wrong_range:
                     start += 1
-                response = Response(clock, start, end, alternate_rate,
+                response = Response(clock, start, end, observed.alternate_rate,
                                     b'0' * len(PAYLOAD) if wrong_bytes else PAYLOAD,
                                     on_read if stop_on_probe else None)
             else:
@@ -117,17 +122,95 @@ def test_readinto_and_context_manager_follow_the_live_upstream():
     assert all(r.io.closed for r in log.responses)
 
 
-@pytest.mark.parametrize('bad', ['wrong_bytes', 'wrong_range', 'slow', 'stop'])
+@pytest.mark.parametrize('bad', ['wrong_bytes', 'wrong_range', 'stop_on_probe'])
 def test_rejected_alternate_never_replaces_primary(bad):
-    options = {'slow': {'alternate_rate': 20_000}, 'stop': {'stop_on_probe': True}}
-    handler, manager, primary, _, entry, log, headers = setup(**options.get(bad, {bad: True}))
+    handler, manager, primary, _, entry, log, headers = setup(**{bad: True})
     for _ in range(2):
         response = handler._open_upstream_with_fallback(primary, headers)
         assert read_all(response) == PAYLOAD[START:END + 1]
         response.close()
     assert manager._sessions == {'primary': primary}
-    assert entry.server == 'l01' and len(log.resolved) == 1 and not log.messages
+    assert entry.server == 'l01' and len(log.resolved) == 1
+    assert len(log.messages) == (0 if bad == 'stop_on_probe' else 1)
     assert all(r.io.closed for r in log.responses)
+
+
+def test_start_of_file_checks_sustained_buffering_earlier_without_skipping_bytes():
+    handler, _, primary, _, _, log, _ = setup()
+    with handler._open_upstream_with_fallback(primary, {'Range': f'bytes=0-{END}'}) as response:
+        prefix = b''.join(response.read(4096) for _ in range(3))
+        assert not log.resolved
+        prefix += response.read(4096)
+        assert len(log.resolved) == 1 and 4 <= log.clock.t < 5
+        assert prefix + read_all(response) == PAYLOAD[:END + 1]
+
+
+@pytest.mark.parametrize('failure', [20_000, None, TimeoutError('fixture-token')])
+def test_transient_failure_can_recover_at_the_current_byte_after_fresh_stalls(failure):
+    handler, manager, primary, secondary, entry, log, headers = setup(alternate_rate=failure)
+    with handler._open_upstream_with_fallback(primary, headers) as response:
+        prefix = b''.join(response.read(CHUNK) for _ in range(5))
+        assert len(log.resolved) == 1 and manager._sessions == {'primary': primary}
+        assert not log.remembered and '20s' in log.messages[0]
+        log.alternate_rate = 4_000_000
+        # A late response must not consume the cooldown while probing.
+        prefix += b''.join(response.read(CHUNK) for _ in range(11))
+        assert len(log.resolved) == 1
+        prefix += response.read(CHUNK)
+        assert len(log.resolved) == 2 and entry.server == 'b01'
+        assert prefix + read_all(response) == PAYLOAD[START:END + 1]
+    with handler._open_upstream_with_fallback(secondary, headers) as reopened:
+        assert read_all(reopened) == PAYLOAD[START:END + 1]
+    assert len(log.resolved) == 2 and manager._sessions == {'primary': secondary}
+    assert all(r.io.closed for r in log.responses)
+    assert 'fixture-token' not in ''.join(log.messages)
+
+
+@pytest.mark.parametrize('state', [None, (False, 3, 80)])
+def test_cooldown_does_not_schedule_a_probe_during_pause_seek_or_healthy_playback(state):
+    handler, manager, primary, _, _, log, headers = setup(alternate_rate=20_000)
+    with handler._open_upstream_with_fallback(primary, headers) as response:
+        for _ in range(5):
+            response.read(CHUNK)
+        log.state = state
+        log.alternate_rate = 4_000_000
+        read_all(response)
+    assert len(log.resolved) == 1 and manager._sessions == {'primary': primary}
+
+
+def test_overlapping_ranges_share_delays_and_stop_after_two_retries():
+    handler, manager, primary, _, _, log, headers = setup(alternate_rate=20_000)
+    with handler._open_upstream_with_fallback(primary, headers) as first:
+        with handler._open_upstream_with_fallback(primary, headers) as second:
+            for _ in range(4):
+                second.read(CHUNK)
+            for _ in range(3):
+                first.read(CHUNK)
+            assert len(log.resolved) == 1
+            for _ in range(11):
+                second.read(CHUNK)
+            assert len(log.resolved) == 1
+            second.read(CHUNK)
+            assert len(log.resolved) == 2 and '60s' in log.messages[-1]
+            for _ in range(31):
+                first.read(CHUNK)
+            assert len(log.resolved) == 2
+            first.read(CHUNK)
+            assert len(log.resolved) == 3
+            read_all(first)
+            read_all(second)
+    assert len(log.resolved) == 3 and manager._sessions == {'primary': primary}
+    assert all(r.io.closed for r in log.responses) and not log.remembered
+
+
+def test_busy_wake_lock_does_not_disable_future_probes_or_block_the_reader():
+    handler, _, primary, _, entry, log, headers = setup()
+    with handler._open_upstream_with_fallback(primary, headers) as response:
+        with entry.lock:
+            prefix = b''.join(response.read(CHUNK) for _ in range(5))
+        assert not log.resolved
+        assert prefix + read_all(response) == PAYLOAD[START:END + 1]
+    assert len(log.resolved) == 1
 
 
 def test_pausing_or_seeking_clears_buffering_samples():

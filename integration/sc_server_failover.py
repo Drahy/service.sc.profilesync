@@ -4,6 +4,7 @@ import json
 import re
 import time
 from collections import deque
+from enum import Enum
 from http.client import HTTPException
 from urllib.parse import urlsplit
 
@@ -12,6 +13,28 @@ OTHER_EDGE = {'b01': 'l01', 'l01': 'b01'}
 OVERLAP = 4096
 PROBE_BYTES = 256 * 1024
 TRANSFER_ERRORS = (OSError, HTTPException, ValueError)
+RETRY_DELAYS = (20, 60)
+
+
+class _TemporaryFailure(Enum):
+    SLOW = 'too slow'
+    UNAVAILABLE = 'unavailable'
+
+
+def _record_failure(entry, failure, now, log):
+    """Keep the original stream and share retry limits across its ranges."""
+    retries = getattr(entry, 'failover_retries', 0)
+    if isinstance(failure, _TemporaryFailure) and retries < len(RETRY_DELAYS):
+        delay = RETRY_DELAYS[retries]
+        entry.failover_after = now + delay
+        entry.failover_retries = retries + 1
+        if log is not None:
+            log(f'Kra alternate {failure.value}. Check for further stalls after {delay}s')
+        return
+    entry.failover_done = True
+    if log is not None:
+        reason = 'could not be verified' if failure is None else f'{failure.value} after retries'
+        log(f'Kra alternate {reason}. Keeping the current server for this stream')
 
 
 def kodi_playback_state(handle):
@@ -74,19 +97,19 @@ def _bounds(response):
 class _StreamReader:
     """Keep the original HTTP response headers and read from either origin."""
 
-    def __init__(self, response, bounds, playback_state, switch, clock):
+    def __init__(self, response, bounds, playback_state, switch, clock, entry):
         self._initial = self._current = response
         self._position, self._end, self._size = bounds
         self._playback_state = playback_state
         self._switch = switch
         self._clock = clock
-        self._next_sample = clock() + 6
+        self._entry = entry
+        self._next_sample = clock() + (2 if self._position == 0 else 6)
         self._buffering = deque(maxlen=3)
         self._low_since = None
         self._confirm = None
         self._tail = b''
         self._pending = b''
-        self._attempted = False
 
     def __getattr__(self, name):
         # Stop must shut down whichever upstream socket is currently in use.
@@ -121,7 +144,7 @@ class _StreamReader:
             data = self._current.read(amount)
         except TRANSFER_ERRORS as failure:
             data, error = b'', failure
-        if not self._attempted and amount != 0:
+        if amount != 0 and not getattr(self._entry, 'failover_done', False):
             self._position += len(data)
             self._tail = (self._tail + data[-OVERLAP:])[-OVERLAP:]
             self._consider_switch(not data)
@@ -133,16 +156,25 @@ class _StreamReader:
             raise error
         return data
 
+    def _reset_samples(self):
+        self._buffering.clear()
+        self._low_since = None
+
     def _consider_switch(self, interrupted):
         now = self._clock()
+        # A concurrent range may have tried the other server. Require fresh
+        # evidence after its cooldown, still tracking every byte in read().
+        retry_at = getattr(self._entry, 'failover_after', 0)
+        if retry_at > self._next_sample:
+            self._next_sample = retry_at
+            self._reset_samples()
         if (now < self._next_sample or len(self._tail) < OVERLAP
                 or self._end - self._position < PROBE_BYTES):
             return
         self._next_sample = now + 1
         state = self._playback_state()
         if state is None:
-            self._buffering.clear()
-            self._low_since = None
+            self._reset_samples()
             return
         buffering, duration, fill = state
         minimum_speed = self._size / duration
@@ -167,7 +199,7 @@ class _StreamReader:
                                  or now - self._buffering[0] >= 5)
         if not stalled and not starved:
             return
-        self._attempted = True
+        self._reset_samples()
         replacement = self._switch(self._position - len(self._tail), self._end, self._size,
                                    self._tail, minimum_speed)
         if replacement is not None:
@@ -232,19 +264,25 @@ def install_server_failover(server, get_token, log=None, playback_state=kodi_pla
                 return playback_state(handle)
 
             def switch(start, end, size, overlap, minimum_speed):
-                # Only one attempt per handle, even if Kodi has overlapping ranges.
+                # All ranges share one retry budget and at most one switch.
                 if not entry.lock.acquire(blocking=False):
                     return None
                 try:
-                    if getattr(entry, 'failover_attempted', False) or active() is None:
+                    if (getattr(entry, 'failover_done', False) or clock() < getattr(entry, 'failover_after', 0)
+                            or active() is None or self.session_manager.get(handle) is not session):
                         return None
-                    entry.failover_attempted = True
-                    return self._alternate(entry, handle, session, opener, headers, active,
-                                           (start, end, size), overlap, minimum_speed)
+                    result = self._alternate(entry, handle, session, opener, headers, active,
+                                             (start, end, size), overlap, minimum_speed)
+                    if isinstance(result, tuple):
+                        entry.failover_done = True
+                        return result
+                    if active() is not None and self.session_manager.get(handle) is session:
+                        _record_failure(entry, result, clock(), log)
+                    return None
                 finally:
                     entry.lock.release()
 
-            return _StreamReader(response, bounds, active, switch, clock)
+            return _StreamReader(response, bounds, active, switch, clock, entry)
 
         def _alternate(self, entry, handle, old_session, opener, headers, active, bounds,
                        overlap, minimum_speed):
@@ -274,14 +312,17 @@ def install_server_failover(server, get_token, log=None, playback_state=kodi_pla
                 range_headers = {k: v for k, v in headers.items() if k.lower() not in ('range', 'accept-encoding')}
                 range_headers.update({'Range': f'bytes={start}-{end}', 'Accept-Encoding': 'identity'})
                 response = opener(candidate, range_headers)
-                if response is None or _bounds(response) != bounds:
+                if response is None:
+                    return _TemporaryFailure.UNAVAILABLE
+                if _bounds(response) != bounds:
                     return None
                 begin = clock()
                 probe = response.read(PROBE_BYTES)
                 rate = len(probe) / max(clock() - begin, .001)
-                if (len(probe) != PROBE_BYTES or not probe.startswith(overlap)
-                        or rate < minimum_speed * 1.15 or active() is None):
+                if len(probe) != PROBE_BYTES or not probe.startswith(overlap) or active() is None:
                     return None
+                if rate < minimum_speed * 1.15:
+                    return _TemporaryFailure.SLOW
                 with manager._lock:
                     if (manager._sessions.get(handle) is not old_session
                             or getattr(self, '_sc_cancelled', False)):
@@ -302,8 +343,9 @@ def install_server_failover(server, get_token, log=None, playback_state=kodi_pla
                         pass  # Saving a preference must never terminate a working stream.
 
                 return response, probe[len(overlap):], confirm
-            except (OSError, HTTPException, ValueError, TypeError, AttributeError):
-                # Leave the original request in place if a second origin is unavailable.
+            except (OSError, HTTPException):
+                return _TemporaryFailure.UNAVAILABLE
+            except (ValueError, TypeError, AttributeError):
                 return None
             finally:
                 if candidate is not None:
@@ -316,4 +358,4 @@ def install_server_failover(server, get_token, log=None, playback_state=kodi_pla
     setattr(FailoverHandler, upstream, FailoverHandler._with_failover)
     server.RequestHandlerClass = FailoverHandler
     if log is not None:
-        log('Kra server failover is available for sustained buffering')
+        log('Kra server failover is available for sustained buffering with limited retries')

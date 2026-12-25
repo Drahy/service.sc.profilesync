@@ -138,19 +138,24 @@ On the reviewed SC Helper 1.22.1 Kodi build, check and apply
 `server_failover.py`. Install the wrapper between wake recovery and Stop
 cancellation. Restart the helper after playback has stopped.
 
-After a six-second startup allowance, SC Helper samples an eligible `b01` or
-`l01` transfer at most once per second. It reacts to three buffering samples
+SC Helper starts sampling an eligible `b01` or `l01` transfer after two
+seconds for reads starting at byte zero or six seconds for other ranges.
+It samples at most once per second and reacts to three buffering samples
 in 35 seconds, two at least five seconds apart within that window, or a read
 interruption during buffering. It also checks for at least four seconds of
 cache fill at or below 3% with throughput below 85% of the average file rate.
 Pausing and seeking clear the samples. The last 15 seconds and Webshare
 playback are excluded.
 
-The helper tries the other server once per playback handle. It resolves the
+The helper switches at most once per playback handle. It resolves the
 original file with the active account, checks the exact range and file size,
 compares the last 4096 bytes and requires a probe rate at least 15% above
 the average file rate. Only then does it continue from the next byte. Failed
-probes leave the original stream available. If healthy playback with at least
+probes leave the original stream available. A slow or unreachable alternate
+allows up to two retries, after waits of 20 and then 60 seconds. Each retry
+requires fresh evidence of stalls or inadequate throughput after the wait.
+Overlapping requests and seeks share these limits. An invalid range, size
+or byte comparison ends attempts for that handle. If healthy playback with at least
 20% cache fill lasts five seconds within the first 45 seconds after a switch,
 the helper updates the local Stream Cinema server preference only if it still
 names the previous server. The next scheduled speed test can select a new one.
