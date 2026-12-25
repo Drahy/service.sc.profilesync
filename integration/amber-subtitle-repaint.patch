@@ -1,0 +1,21 @@
+diff --git a/1080i/VideoFullScreen.xml b/1080i/VideoFullScreen.xml
+--- a/1080i/VideoFullScreen.xml
++++ b/1080i/VideoFullScreen.xml
+@@ -16,6 +16,17 @@
+ 	<onload condition="!String.IsEmpty(Window(home).Property(OSDinfodialogButtonActive))">ClearProperty(OSDinfodialogButtonActive,home)</onload>
+ 	<onunload>ClearProperty(BringDownSeekBar,Home)</onunload>
+ 	<controls>
++		<!-- Kodi #30398: refresh the Android GUI plane after queued subtitle frames drain. -->
++		<control type="image">
++			<width>1</width>
++			<height>1</height>
++			<texture>colors/white.png</texture>
++			<colordiffuse>00FFFFFF</colordiffuse>
++			<visible>System.Platform.Android + String.IsEqual(System.BuildVersionShort,22.0-RC2) + Player.HasVideo + !VideoPlayer.SubtitlesEnabled + !Player.Paused + !Player.Caching</visible>
++			<animation effect="fade" start="0" end="100" delay="400" time="80" reversible="false">Visible</animation>
++			<animation effect="fade" start="0" end="100" delay="600" time="80" condition="System.Platform.Android + String.IsEqual(System.BuildVersionShort,22.0-RC2)">WindowOpen</animation>
++		</control>
++
+ 		<control type="group" id="1">
+ 			<visible>!String.IsEmpty(Player.SeekNumeric)</visible>
+ 			<top>150</top>

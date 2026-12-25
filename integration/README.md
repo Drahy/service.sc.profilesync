@@ -191,6 +191,30 @@ for overlapping reads. Server failover still compares the original data.
 The helper does not save media or change the source file, acceleration,
 resume position or skin. Network stalls remain a separate issue.
 
+## Clear hidden text subtitles in Amber on Android
+
+Kodi 22 RC2 can keep the last line of a text subtitle on the Android GUI
+layer after visibility turns off. The video layer keeps advancing. This
+matches [Kodi issue 30398](https://github.com/xbmc/xbmc/issues/30398).
+The native fix by kontell [landed in Piers after RC2](https://github.com/xbmc/xbmc/pull/30575).
+
+For Amber 3.99.02 on the affected Sony TV, back up
+`1080i/VideoFullScreen.xml` and check [the skin patch](amber-subtitle-repaint.patch)
+with `git apply --check` from the skin root. Apply with `git apply` and
+restart Kodi when playback can be interrupted. The patch adds a transparent
+one-pixel image. A brief, delayed visibility animation requests a repaint
+after queued pictures drain. It also covers entering fullscreen and resuming
+from pause or buffering with subtitles off. It never calls the player,
+opens the OSD or continuously refreshes the screen.
+
+Check with text visible, turn subtitles off during a line and confirm
+the image clears without bringing up the controls. Check the picture
+again after resuming. Both the visibility condition and the opening
+animation are scoped to Kodi 22.0-RC2 on Android. Later versions skip the
+workaround. Use `git apply -R --check` and `git apply -R` to remove it
+from a matching installation. A skin reinstall can replace the XML.
+Profile Sync does not distribute this separate skin patch.
+
 ## Optional Amber shutdown guards
 
 The [Amber patch](amber-shutdown.patch) contains the companion changes tested with Amber 3.99.02 on Kodi 21.3. It avoids empty search resets and prevents unload hooks from scheduling deferred skin-setting saves after the profile service has begun stopping. Normal navigation retains its existing behavior; the guard is ignored while SC Profile Sync is disabled. Shutdown skips the final Home focus/background writes and retains their previously stored values. This does not affect Stream Cinema's separate season/episode navigation checkpoints.
