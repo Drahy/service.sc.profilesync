@@ -78,6 +78,22 @@ settings, account credentials and viewing databases are not part of code backups
 
 The shared Up Next preferences retain compact mode (`simpleMode=0`), allow Back to hide the popup while playback continues (`stopAfterClose=false`), and disable early credits autoplay (`autoPlayCreditsTime=0`). Manual selection of the next episode remains available. Per-addon update policies stay local to each device.
 
+## Choose audio from file metadata
+
+Copy `integration/sc_audio_language.py` to Stream Cinema as
+`resources/lib/services/audio_language.py`. Apply `patch_audio_language.transform`
+to `resources/lib/services/player.py` in the reviewed 2.6.10.3+k19 integration.
+The transform checks the existing selector and leaves the other playback hooks
+intact. Restart Kodi when idle to load both files. This is separate from the
+SC Profile Sync package.
+
+At the start of each film or episode, including Up Next, use the saved title
+preference first and then the two configured languages for the active profile.
+For each language, prefer the file's language tag, then an exact track name,
+then a matching catalogue entry for an unidentified track. Catalogue positions
+are used only when they line up with the complete Kodi track list. Keep the
+current track on a tie. Manual changes during playback remain in effect.
+
 ## Restore an interrupted Up Next prompt
 
 Apply `upnext-popup-recovery.patch` to the official Up Next 1.3.5 addon root.
