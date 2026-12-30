@@ -43,7 +43,10 @@ def _video_blocks(data):
     _check(data.startswith(b'\x1aE\xdf\xa3'))
     segment = next(x for x in _elements(data, 0, 1 << 60) if x[0] == 0x18538067)
     track = None
+    clusters = 0
     for tag, start, end in _elements(data, *segment[1:]):
+        if clusters and tag != 0x1f43b675:
+            return  # Do not cross intervening metadata or a new track definition.
         if tag == 0x1654ae6b:  # Tracks
             for kind, a, b in _elements(data, start, end):
                 if kind != 0xae:
@@ -59,6 +62,7 @@ def _video_blocks(data):
         if tag != 0x1f43b675:  # Cluster
             continue
         _check(track)
+        clusters += 1
         for kind, a, b in _elements(data, start, end):
             _check(kind != 0xa0)  # BlockGroup may carry a codec state change.
             if kind != 0xa3:
@@ -67,7 +71,9 @@ def _video_blocks(data):
             if number == track:
                 _check(header + 3 < b <= len(data) and not data[header + 2] & 6)
                 yield header + 3, b
-        return
+        # A muxer can put the recovery picture at the start of the next cluster.
+        if clusters == 2:
+            return
 
 
 def _units(data, start, end):
@@ -101,7 +107,7 @@ class _Bits:
         self.pos += zeros
         return self.take(zeros + 1) - 1
 
-    def marking(self, is_b):
+    def _weighted_lists(self, is_b):
         if is_b:
             self.take()  # direct_spatial_mv_pred_flag
         _check(not self.take())  # default number of active references
@@ -116,6 +122,11 @@ class _Bits:
                 if self.take():
                     for _ in range(count):
                         self.ue()
+
+    def marking(self, slice_type):
+        # An intra-coded top field (all-I slice type 7) has no prediction lists.
+        if slice_type != 7:
+            self._weighted_lists(slice_type == 6)
         _check(self.take() and self.ue() == 1)
         offset = self.pos
         first = self.ue()
@@ -132,9 +143,12 @@ def _find(data):
     for index, (start, end) in enumerate(_video_blocks(data)):
         units = _units(data, start, end)
         kinds = [t for t, _, _ in units if t != 6]  # allow SEI
-        if not index:
-            _check(kinds == [7, 8, 5, 1] and units[0][0] == 7 and units[1][0] == 8)
-            _check(data[units[0][1]:units[0][2]] == _SPS and data[units[1][1]:units[1][2]] == _PPS)
+        recovery = index == weighted and kinds == [7, 8, 1, 1]
+        if not index or recovery:
+            _check(kinds == ([7, 8, 1, 1] if recovery else [7, 8, 5, 1]))
+            _check(units[0][0] == 7 and units[1][0] == 8)
+            _check(data[units[0][1]:units[0][2]] == _SPS)
+            _check(data[units[1][1]:units[1][2]] == (_WEIGHTED if recovery else _PPS))
         elif weighted:
             _check(kinds == [1, 1])
         else:
@@ -156,10 +170,10 @@ def _find(data):
                 _check(bits.ue() == 24000)
             _check(frame == (first + index) % 512)
             bits.take(8)  # pic_order_cnt_lsb
-            _check(typ == expected)
+            _check(typ == (7 if recovery and not bottom else expected))
             if weighted and not bottom:
-                offset, pair = bits.marking(typ == 6)
-                if typ == 5:
+                offset, pair = bits.marking(typ)
+                if typ in (5, 7):
                     _check(pair == (2, 1))
                 else:
                     _check(pair == (14, 13))

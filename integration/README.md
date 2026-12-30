@@ -186,7 +186,9 @@ Sony workaround, remove `from sony_playback import listen` and
 `sony_listener = listen(monitor, port)` from `service.py`. Keep the monitor
 and its wait intact. Check and apply `sc-helper-sony-playback.patch` in the
 helper root, then copy `sc_sony_playback.py` there as `sony_playback.py`.
-Restart Kodi. To roll back, restore both files together while Kodi is closed.
+If the helper already calls `install_sony_playback`, update just
+`sony_playback.py` and keep its existing registration. Restart Kodi.
+To roll back, restore the files changed during installation while Kodi is closed.
 This optional helper change is separate from the SC Profile Sync ZIP.
 
 Some 1080-line recordings contain pairs of H.264 fields even when Kodi
@@ -200,8 +202,12 @@ audio packet and byte position. Kodi and Amber handle manual seeks as usual.
 
 Only the active Stream Cinema proxy session is eligible. The reader checks
 the initial Matroska header and inspects a bounded prefix only for the known
-AVC configuration. It requires matching parameter sets, field pairs, frame
-numbers and reference commands. Unrecognized or incomplete openings pass
+AVC configuration. It can follow the same track into a second adjacent
+Matroska cluster within the original read limit. A repeated sequence header at
+the splice must match the initial SPS and weighted PPS. The recovery picture
+must have an intra-coded top field and a predictive bottom field with the
+expected frame number, followed by the same broken reference commands.
+Unrecognized or incomplete openings pass
 through unchanged. The session remembers the original and corrected bytes
 for overlapping reads. Server failover still compares the original data.
 The helper does not save media or change the source file, acceleration,
