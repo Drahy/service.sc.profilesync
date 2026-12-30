@@ -192,26 +192,30 @@ To roll back, restore the files changed during installation while Kodi is closed
 This optional helper change is separate from the SC Profile Sync ZIP.
 
 Some 1080-line recordings contain pairs of H.264 fields even when Kodi
-reports progressive video. After four or five re-encoded frames, the first
-weighted B picture tries to release two fields from before the recording
-started. This can leave stale pictures in the hardware decoder during both
-manual playback and Up Next. A delayed seek used to interrupt playback and
-show the timeline. The helper now corrects the two reference numbers in
-memory before the decoder receives them. It keeps every picture, timestamp,
-audio packet and byte position. Kodi and Amber handle manual seeks as usual.
+reports progressive video. At a splice the first weighted B picture can
+ask the decoder to release two fields from before the last reset. This can
+leave stale pictures on the Sony hardware decoder. An earlier check stopped
+after two Matroska clusters and assumed each picture advanced the reference
+number. A non-reference pair can share that number with the next reference.
 
-Only the active Stream Cinema proxy session is eligible. The reader checks
-the initial Matroska header and inspects a bounded prefix only for the known
-AVC configuration. It can follow the same track into a second adjacent
-Matroska cluster within the original read limit. A repeated sequence header at
-the splice must match the initial SPS and weighted PPS. The recovery picture
-must have an intra-coded top field and a predictive bottom field with the
-expected frame number, followed by the same broken reference commands.
-Unrecognized or incomplete openings pass
-through unchanged. The session remembers the original and corrected bytes
-for overlapping reads. Server failover still compares the original data.
-The helper does not save media or change the source file, acceleration,
-resume position or skin. Network stalls remain a separate issue.
+The helper follows the selected AVC track through successive Matroska
+clusters as Kodi reads them. It checks block headers and skips unrelated
+payloads by length. A new candidate requires a matching sequence header,
+picture parameters and an IDR reset. Both fields, the reference sequence,
+the change to weighted prediction and the exact invalid release commands
+must agree. A rejected candidate cannot resume without a fresh reset.
+Only the two release numbers change. Pictures, timestamps, audio, byte
+offsets and the source file are preserved.
+
+Inspection adds no network requests and retains at most one unfinished
+element between consecutive HTTP ranges. The parser limits individual
+track descriptions and candidate pictures to 1,05 MB each.
+A discontinuous read can replay a verified correction where the original
+bytes still match. An incomplete first read through a release is never
+patched retroactively. Unsupported tracks and unsafe layouts pass through.
+Only the active Stream Cinema session is eligible. Server failover compares
+the original data. Manual playback and Up Next use the same path without
+seeking, displaying the timeline or changing resume and subtitle settings.
 
 ## Clear hidden text subtitles in Amber on Android
 

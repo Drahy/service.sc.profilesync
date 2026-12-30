@@ -12,7 +12,9 @@ _SPS = bytes.fromhex('67640028ac34a501e0111f780a10101014000003000400000300ca50')
 _PPS = bytes.fromhex('68ea475250')
 _WEIGHTED = bytes.fromhex('68ea575250')
 _CONFIG = bytes.fromhex('01640028ffe1001c') + _SPS + b'\x01\x00\x05' + _PPS
-_LIMIT = 384 * 1024
+_LEAD = len(_SPS).to_bytes(4, 'big') + _SPS + len(_PPS).to_bytes(4, 'big') + _PPS
+_FIRST_NAL = _LEAD[:5]
+_MAX_ELEMENT = 1024 * 1024  # per Tracks element or candidate picture, not per file
 
 
 def _check(condition):
@@ -38,42 +40,81 @@ def _elements(data, pos, end):
         yield tag, start, pos
 
 
-def _video_blocks(data):
-    """Yield only complete, unlaced SimpleBlocks from the first AVC track."""
-    _check(data.startswith(b'\x1aE\xdf\xa3'))
-    segment = next(x for x in _elements(data, 0, 1 << 60) if x[0] == 0x18538067)
+def _track_number(payload):
     track = None
-    clusters = 0
-    for tag, start, end in _elements(data, *segment[1:]):
-        if clusters and tag != 0x1f43b675:
-            return  # Do not cross intervening metadata or a new track definition.
-        if tag == 0x1654ae6b:  # Tracks
-            for kind, a, b in _elements(data, start, end):
-                if kind != 0xae:
-                    continue
-                fields = {k: data[i:j] for k, i, j in _elements(data, a, b)
-                          if k in (0x83, 0xd7, 0x86, 0x63a2, 0x6d80)}
-                if fields.get(0x83) == b'\x01':
-                    _check(track is None and 0x6d80 not in fields
-                           and fields.get(0x86) == b'V_MPEG4/ISO/AVC'
-                           and fields.get(0x63a2) == _CONFIG)
-                    _check(0 < len(fields[0xd7]) <= 8)
-                    track = int.from_bytes(fields[0xd7], 'big')
-        if tag != 0x1f43b675:  # Cluster
+    for kind, a, b in _elements(payload, 0, len(payload)):
+        if kind != 0xae:
             continue
-        _check(track)
-        clusters += 1
-        for kind, a, b in _elements(data, start, end):
-            _check(kind != 0xa0)  # BlockGroup may carry a codec state change.
+        fields = {k: payload[i:j] for k, i, j in _elements(payload, a, b)
+                  if k in (0x83, 0xd7, 0x86, 0x63a2, 0x6d80)}
+        if fields.get(0x83) == b'\x01':
+            _check(track is None and 0x6d80 not in fields
+                   and fields.get(0x86) == b'V_MPEG4/ISO/AVC'
+                   and fields.get(0x63a2) == _CONFIG)
+            _check(0 < len(fields[0xd7]) <= 8)
+            track = int.from_bytes(fields[0xd7], 'big')
+    _check(track)
+    return track
+
+
+def _header(pos, end):
+    """Ask the reader for just the EBML ID and size, at most 4 + 8 bytes."""
+    raw = yield pos, min(12, end - pos)
+    tag, size_at = _vint(raw, 0, True)
+    size, start = _vint(raw, size_at)
+    start += pos
+    _check(tag != 0xbf and start + size <= end)
+    return tag, start, start + size
+
+
+def _scan(found):
+    """Follow EBML offsets in order. Never search compressed bytes for signatures."""
+    tag, _, pos = yield from _header(0, 1 << 60)
+    _check(tag == 0x1a45dfa3)
+    while True:
+        tag, start, pos = yield from _header(pos, 1 << 60)
+        if tag == 0x18538067:
+            break
+        _check(tag == 0xec)
+    end, pos = pos, start
+    track = None
+    opening = _Opening()
+    while pos < end:
+        tag, start, pos = yield from _header(pos, end)
+        if tag == 0x1654ae6b:
+            _check(track is None and pos - start <= _MAX_ELEMENT)
+            track = _track_number((yield start, pos - start))
+        if tag != 0x1f43b675:
+            opening.reset()
+            continue
+        _check(track and start < pos)
+        cursor = start
+        while cursor < pos:
+            kind, a, cursor = yield from _header(cursor, pos)
+            _check(kind != 0xa0)  # A BlockGroup can change the codec state.
             if kind != 0xa3:
                 continue
-            number, header = _vint(data, a)
-            if number == track:
-                _check(header + 3 < b <= len(data) and not data[header + 2] & 6)
-                yield header + 3, b
-        # A muxer can put the recovery picture at the start of the next cluster.
-        if clusters == 2:
-            return
+            head = yield a, min(16, cursor - a)
+            number, header = _vint(head, 0)
+            if number != track:
+                continue
+            _check(header + 3 < cursor - a and not head[header + 2] & 6)
+            a += header + 3
+            # A fresh splice must start with this encoder's exact SPS packet.
+            # Ordinary pictures cost only their block header, no payload copy.
+            starts = head[header + 3:].startswith(_FIRST_NAL)
+            if not opening.active:
+                if not starts or cursor - a < len(_LEAD) or (yield a, len(_LEAD)) != _LEAD:
+                    continue
+            if cursor - a > _MAX_ELEMENT:
+                opening.reset()
+                continue
+            picture = yield a, cursor - a
+            patch = opening.feed(picture, starts)
+            del picture
+            if patch:
+                offset, old, new = patch
+                found((a + offset, old, new))
 
 
 def _units(data, start, end):
@@ -136,54 +177,87 @@ class _Bits:
         return offset, (first, second)
 
 
-def _find(data):
-    """Match the entire splice, not an arbitrary sequence inside compressed data."""
-    weighted = None
-    first = None
-    for index, (start, end) in enumerate(_video_blocks(data)):
-        units = _units(data, start, end)
-        kinds = [t for t, _, _ in units if t != 6]  # allow SEI
-        recovery = index == weighted and kinds == [7, 8, 1, 1]
-        if not index or recovery:
-            _check(kinds == ([7, 8, 1, 1] if recovery else [7, 8, 5, 1]))
+class _Opening:
+    """Track paired fields from a verified reset to the first weighted B picture."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.active = False
+        self.references = 0
+        self.next_frame = None
+        self.weighted = None
+
+    def feed(self, data, starts):
+        try:
+            return self._picture(data, starts)
+        except (ValueError, IndexError):
+            # Reject the entire candidate. Only a fresh verified IDR can restart it.
+            self.reset()
+            return None
+
+    def _picture(self, data, starts):
+        units = _units(data, 0, len(data))
+        kinds = [t for t, _, _ in units if t != 6]
+        initial = starts and kinds == [7, 8, 5, 1]
+        recovery = self.weighted == 5 and kinds == [7, 8, 1, 1]
+        if initial:
+            self.reset()
+            self.active = True
+        _check(self.active)
+        if initial or recovery:
             _check(units[0][0] == 7 and units[1][0] == 8)
             _check(data[units[0][1]:units[0][2]] == _SPS)
-            _check(data[units[1][1]:units[1][2]] == (_WEIGHTED if recovery else _PPS))
-        elif weighted:
+            _check(data[units[1][1]:units[1][2]] == (_PPS if initial else _WEIGHTED))
+        elif self.weighted:
             _check(kinds == [1, 1])
         else:
-            _check(index <= 4 and kinds in ([1, 1], [1, 1, 8]))
-        expected = 2 if not index else 0
-        if weighted:
-            expected = 5 if index == weighted else 6
+            _check(kinds in ([1, 1], [1, 1, 8]))
+
+        expected = 2 if initial else self.weighted or 0
         fields = [(a, b) for kind, a, b in units if kind in (1, 5)]
+        disposable = not expected and data[fields[0][0]] == 0x01
         for bottom, (a, b) in enumerate(fields):
             bits = _Bits(data, a, b)
-            _check(bits.take(8) == (0x65 if not index and not bottom else 0x41))
+            idr = initial and not bottom
+            _check(bits.take(8) == (0x65 if idr else 0x01 if disposable else 0x41))
             _check(bits.ue() == 0)
             typ = bits.ue()
             _check(bits.ue() == 0)
             frame = bits.take(9)
             _check(bits.take(2) == 2 + bottom)
-            if first is None:
-                first = frame
+            if idr:
+                self.next_frame = frame
                 _check(bits.ue() == 24000)
-            _check(frame == (first + index) % 512)
+            _check(frame == self.next_frame)
             bits.take(8)  # pic_order_cnt_lsb
             _check(typ == (7 if recovery and not bottom else expected))
-            if weighted and not bottom:
+            if self.weighted and not bottom:
                 offset, pair = bits.marking(typ)
                 if typ in (5, 7):
                     _check(pair == (2, 1))
                 else:
-                    _check(pair == (14, 13))
+                    # N-7 predates the IDR, N-4 is available, and the next
+                    # B picture (N+2) will no longer refer before the IDR.
+                    _check(pair == (14, 13) and self.references < 7 <= self.references + 2)
                     target = a, offset
-        if weighted and index == weighted + 1:
+
+        # A non-reference pair does not consume a frame_num. Both fields
+        # and the following reference must agree, including at the wrap.
+        if not disposable:
+            self.next_frame = (frame + 1) % 512
+            self.references += 1
+        if self.weighted == 6:
+            self.reset()
             return _correction(data, *target)
-        if kinds[-1] == 8:
-            _check(index in (3, 4) and units[-1][0] == 8
-                   and data[units[-1][1]:units[-1][2]] == _WEIGHTED)
-            weighted = index + 1
+        if self.weighted == 5:
+            self.weighted = 6
+        elif kinds[-1] == 8:
+            _check(units[-1][0] == 8 and data[units[-1][1]:units[-1][2]] == _WEIGHTED)
+            self.weighted = 5
+        elif self.references >= 6:
+            self.reset()
 
 
 def _correction(data, start, bit):
@@ -202,11 +276,30 @@ def _correction(data, start, bit):
     return pos, old, new
 
 
+class _Inspector:
+    def __init__(self):
+        self.patches = []
+        self.walk = _scan(self.patches.append)
+        self.request = next(self.walk)
+
+    def through(self, stop, take):
+        """Inspect only elements starting in the bytes about to be delivered."""
+        try:
+            while self.request[0] < stop:
+                start, length = self.request
+                data = take(start, length)
+                _check(len(data) == length)
+                self.request = self.walk.send(data)
+            return True
+        except (ValueError, KeyError, IndexError, StopIteration):
+            return False
+
+
 def correction(data):
-    try:
-        return _find(data)
-    except (ValueError, KeyError, IndexError, StopIteration):
-        return None
+    """Report the first verified patch using the same parser as the proxy."""
+    inspector = _Inspector()
+    inspector.through(len(data), lambda pos, n: data[pos:pos + n])
+    return inspector.patches[0] if inspector.patches else None
 
 
 def _current(handle):
@@ -219,15 +312,30 @@ def _current(handle):
         return False
 
 
-class _StartReader:
-    """Inspect one bounded prefix on demand, outside the failover byte checks."""
+def _resume(entry, bounds):
+    saved = getattr(entry, 'sony_continuation', None)
+    if saved and saved[:2] == (bounds[2], bounds[0]):
+        entry.sony_continuation = None
+        return saved[2:]
+    return None
 
-    def __init__(self, response, bounds, entry, log):
+
+class _StreamReader:
+    """Follow sequential requests without preloading the recording or issuing new GETs."""
+
+    def __init__(self, response, bounds, entry, log, continuation=None):
         self.response = response
-        self.bounds = bounds
+        self.position, self.end, self.size = bounds
         self.entry = entry
         self.log = log
-        self.pending = None
+        self.pending = bytearray()
+        self.inspector, self.tail = continuation or (_Inspector() if not self.position else None, b'')
+        # A fresh full stream must prove each patch again. Only byte-range
+        # replays may reuse a previous result, subject to the original bytes.
+        size, patches = getattr(entry, 'sony_corrections', (None, ()))
+        self.apply = []
+        if size == self.size and (self.position or self.end + 1 < self.size):
+            self.apply = [p for p in patches if p[0] <= self.end and p[0] + len(p[1]) > self.position]
 
     def __getattr__(self, name):
         return getattr(self.response, name)
@@ -238,57 +346,77 @@ class _StartReader:
     def __exit__(self, *_):
         self.response.close()
 
-    def _prefix(self):
-        start, end, size = self.bounds
-        data = bytearray()
+    def _remember(self, patch):
+        # A range that stopped inside a marking could already have delivered
+        # part of it. Never apply only the second half of a new correction.
+        if patch[0] < self.position:
+            return
+        size, patches = getattr(self.entry, 'sony_corrections', (None, ()))
+        if size != self.size:
+            patches = ()
+        if patch not in self.apply:
+            self.apply.append(patch)
+        if patch not in patches:
+            self.entry.sony_corrections = self.size, patches + (patch,)
+            if self.log:
+                self.log('Corrected Sony H.264 opening field references before decoding')
 
-        def fill(count):
-            count = min(count, end - start + 1)
-            while len(data) < count:
-                part = self.response.read(count - len(data))
-                if not part:
-                    break
-                data.extend(part)
+    def _fill(self, needed):
+        needed = min(needed, self.end + 1 - self.position)
+        while len(self.pending) < needed:
+            part = self.response.read(needed - len(self.pending))
+            if not part:
+                break
+            self.pending.extend(part)
 
-        saved = getattr(self.entry, 'sony_correction', None)
-        if saved and saved[0] == size:
-            patch = saved[1]
-            fill(patch[0] + len(patch[1]) - start)
-        elif start == 0:
-            fill(16384)
-            if _CONFIG not in data:
-                return data
-            fill(_LIMIT)
-            patch = correction(data)
-            if patch:
-                self.entry.sony_correction = size, patch
-        else:
-            return data
-        if patch:
-            pos, old, new = patch
-            left, right = max(0, start - pos), min(len(old), start + len(data) - pos)
-            index = pos + left - start
-            if left < right and data[index:index + right - left] == old[left:right]:
-                data[index:index + right - left] = new[left:right]
-                if self.log and not saved:
-                    self.log('Corrected Sony H.264 opening field references before decoding')
+    def _take(self, pos, count):
+        start = pos - self.position
+        stop = start + count
+        _check(start >= -len(self.tail))
+        self._fill(stop)
+        data = self.pending[max(0, start):max(0, stop)]
+        if start < 0:
+            data = self.tail[len(self.tail) + start:len(self.tail) + min(0, stop)] + data
+        if len(data) < count and pos + len(data) == self.end + 1 < self.size:
+            # The generator is still waiting for this element. Keep only the
+            # unfinished part, not the response, socket or already scanned bytes.
+            self.entry.sony_continuation = self.size, self.end + 1, self.inspector, data
         return data
 
     def read(self, amount=-1):
         if amount == 0:
             return b''
-        if self.pending is None:
-            self.pending = io.BytesIO(self._prefix())
-        if self.pending is False:
+        if not self.inspector and not self.pending and not self.apply:
             return self.response.read(amount)
-        prefix = self.pending.read(amount)
-        if self.pending.tell() == self.pending.getbuffer().nbytes:
-            self.pending = False
         if amount is None or amount < 0:
-            return prefix + self.response.read(amount)
-        if len(prefix) == amount:
-            return prefix
-        return prefix + self.response.read(amount - len(prefix))
+            self.pending.extend(self.response.read(amount))
+            amount = len(self.pending)
+        else:
+            self._fill(amount)
+        count = min(amount, len(self.pending))
+        stop = self.position + count
+        if self.inspector and count:
+            more = self.inspector.through(stop, self._take)
+            self.tail = b''
+            for patch in self.inspector.patches:
+                self._remember(patch)
+            self.inspector.patches.clear()
+            if not more:
+                self.inspector = None
+            elif stop == self.end + 1 < self.size:
+                self.entry.sony_continuation = self.size, stop, self.inspector, b''
+
+        if self.apply:
+            for pos, old, new in self.apply:
+                left, right = max(0, self.position - pos), min(len(old), stop - pos)
+                index = pos + left - self.position
+                if left < right and self.pending[index:index + right - left] == old[left:right]:
+                    self.pending[index:index + right - left] = new[left:right]
+            self.apply = [p for p in self.apply if p[0] + len(p[1]) > stop]
+        result = bytes(memoryview(self.pending)[:count])
+        del self.pending[:count]
+        self.position = stop
+        return result
 
     def readinto(self, target):
         data = self.read(len(target))
@@ -319,13 +447,14 @@ def install_sony_playback(server, log=None):
             handle = path[len('/stream/'):]
             entry = registry.get(handle)
             bounds = _bounds(response)
-            if not entry or not bounds or bounds[0] >= _LIMIT:
+            if not entry or not bounds or not _current(handle):
                 return response
-            if bounds[0] and not getattr(entry, 'sony_correction', None):
-                return response
-            if not _current(handle):
-                return response
-            return _StartReader(response, bounds, entry, log)
+            continuation = _resume(entry, bounds)
+            if bounds[0] and not continuation:
+                size, patches = getattr(entry, 'sony_corrections', (None, ()))
+                if size != bounds[2] or not any(p <= bounds[1] and p + len(b) > bounds[0] for p, b, _ in patches):
+                    return response
+            return _StreamReader(response, bounds, entry, log, continuation)
 
     setattr(SonyHandler, upstream, SonyHandler._sony_open)
     server.RequestHandlerClass = SonyHandler

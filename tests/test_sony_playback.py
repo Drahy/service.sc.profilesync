@@ -192,3 +192,109 @@ def test_bypass_other_sources_and_ordinary_seeks(serve):
     later = Response(raw, 3)
     assert serve(later) is later
     assert serve(Response(b'unrelated data')).read() == b'unrelated data'
+
+
+def cluster_run(*recordings, padding=0, extra_lead=()):
+    """Remux test pictures into separate clusters without a file-size shortcut."""
+    def wide(tag, data):
+        return bytes.fromhex(tag) + (0x10000000 + len(data)).to_bytes(4, 'big') + data
+
+    def cluster(data):
+        return wide('1f43b675', element('e7', b'\x00') + element('a3', data))
+
+    out = []
+    for recording in recordings:
+        segment = next(x for x in sony._elements(recording, 0, len(recording)) if x[0] == 0x18538067)
+        track, blocks = sony._elements(recording, *segment[1:])
+        if not out:
+            out.append(wide('1654ae6b', recording[track[1]:track[2]]))
+        for kind, a, b in sony._elements(recording, *blocks[1:]):
+            if kind == 0xa3 and recording[a] == 0x82:
+                out.append(cluster(recording[a:b]))
+                if recording[a + 4:b].startswith(sony._LEAD):
+                    out.extend(cluster(b'\x81\x00\x00\x00' + b'A' * 8192) for _ in range(padding))
+                    out.extend(cluster(b'\x82\x00\x00\x00' + content) for content in extra_lead)
+    return element('1a45dfa3', b'') + wide('18538067', b''.join(out))
+
+
+def non_reference(frame, second=None):
+    def part(num, bottom):
+        return field(num, 0, bottom).replace(b'\x41', b'\x01', 1)
+    return part(frame, 0) + part(frame if second is None else second, 1)
+
+
+@pytest.mark.parametrize('first,count', [(194, 5), (511, 4)])
+def test_non_reference_fields_repeat_the_number_of_the_next_reference(serve, first, count):
+    # A disposable pair before the regular lead-in, including a frame_num wrap.
+    def remux(pair):
+        return cluster_run(sample(count=count, pair=pair, start=first, weights=True),
+                           extra_lead=[non_reference(first + 1)], padding=55)
+
+    raw = remux((14, 13))
+    fixed = remux((8, 7))
+    pos, _, _ = sony.correction(raw)
+    assert pos > 384 * 1024
+    response = Response(raw)
+    stream = serve(response)
+    assert stream.read(80) == raw[:80]
+    assert response.tell() < 1024
+    assert stream.read(1024) + stream.read() == fixed[80:]
+    assert serve(Response(raw, pos - 2, pos + 7)).read() == fixed[pos - 2:pos + 7]
+
+
+def test_non_reference_pair_cannot_hide_a_jump_or_mixed_fields():
+    for lead in (non_reference(196), non_reference(195, 196),
+                 non_reference(195).replace(b'\x01', b'\x41', 1)):
+        assert sony.correction(cluster_run(sample(start=194), extra_lead=[lead])) is None
+
+
+def test_scan_restarts_only_at_another_verified_reset(serve):
+    first = sample(other=2)
+    valid = sample(pair=(8, 7))
+    raw = cluster_run(first, sample(), valid, sample(count=5, recovery=True))
+    fixed = cluster_run(first, valid, valid, sample(count=5, recovery=True, pair=(8, 7)))
+    assert serve(Response(raw)).read() == fixed
+    assert sony.correction(fixed) is None
+    assert serve(Response(raw, 1)).read() == fixed[1:]
+
+
+def test_consecutive_http_ranges_preserve_split_headers_and_fields(serve):
+    raw = cluster_run(sample(start=194, count=5), extra_lead=[non_reference(195)])
+    fixed = cluster_run(sample(start=194, count=5, pair=(8, 7)), extra_lead=[non_reference(195)])
+    pos, _, _ = sony.correction(raw)
+    cuts = [0, 3, 10, 63, 88, 113, 117, raw.index(sony._WEIGHTED) + 1, pos - 1, len(raw)]
+    parts = [serve(Response(raw, a, b)).read() for a, b in zip(cuts, cuts[1:])]
+    assert b''.join(parts) == fixed
+
+
+def test_a_partial_first_encounter_never_applies_half_a_patch(serve):
+    raw = sample()
+    pos, _, _ = sony.correction(raw)
+    first = serve(Response(raw, 0, pos + 1)).read()
+    assert first + serve(Response(raw, pos + 1)).read() == raw
+
+
+def test_incomplete_or_unrelated_ranges_cannot_supply_a_missing_prefix(serve):
+    raw = sample()
+    first = raw.index(sony._WEIGHTED) + 1
+    assert serve(Response(raw, 0, first)).read() == raw[:first]
+    skipped = Response(raw, first + 1)
+    assert serve(skipped) is skipped
+    changed = Response(raw + b'!', first)
+    assert serve(changed) is changed
+
+
+def test_a_fresh_stream_cannot_inherit_a_patch_after_a_header_change(serve):
+    raw = sample()
+    assert serve(Response(raw)).read() != raw
+    other = raw.replace(sony._CONFIG, bytes(len(sony._CONFIG)))
+    assert serve(Response(other)).read() == other
+
+
+def test_skip_long_ordinary_runs_but_recheck_after_a_new_idr(serve):
+    lead = sample(other=1)
+    raw = cluster_run(lead, sample(count=4), padding=52)
+    verified = cluster_run(lead, sample(count=4, pair=(8, 7)), padding=52)
+    stream = serve(Response(raw))
+    result = b''.join(iter(lambda: stream.read(4096), b''))
+    assert result == verified
