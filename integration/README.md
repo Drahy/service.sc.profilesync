@@ -136,6 +136,41 @@ The notification callback only marks the playback request. The plugin resolver o
 
 For the integration and navigation tests, set `SC_STORAGE_CANDIDATE` to the patched SC `resources/lib/common` directory, then run `pytest -q tests`.
 
+## Preload the next episode for Up Next
+
+This optional integration targets Stream Cinema 2.6.10.3+k19 with the
+transition guard, SC Helper 1.22.1 with the wake and failover integrations,
+and Up Next 1.6.5. Keep the official Up Next addon and its settings intact.
+Back up the installed files below in one directory under their original
+filenames. Run `python patch_next_preload.py ORIGINAL PREPARED` and review
+the generated files. Install the prepared files with Kodi closed.
+
+| Addon | Directory | Files |
+| --- | --- | --- |
+| Stream Cinema | `resources/lib/services` | `player.py` |
+| Stream Cinema | `resources/lib/gui` | `item.py` |
+| Stream Cinema | `resources/lib/api` | `kraska.py` |
+| Stream Cinema | `resources/lib/common` | New `next_queue.py` |
+| SC Helper | Addon root | `service.py` and new `next_buffer.py` |
+
+During the last 32 seconds before the supplied credits mark or end,
+Stream Cinema can make one attempt to prepare the next suggested episode.
+It requires automatic selection, an existing account session and a healthy
+buffer. It skips parental-control sessions, uncertain choices and Webshare.
+The preview uses the same scoring and language preferences as playback
+without a speed test, player, stream picker or history update.
+
+The helper requests up to 2,36 MB of video ranges for a Matroska file,
+even if the viewer later cancels. No video is written to disk. A guarded
+Up Next command can claim the result for 90 seconds after the normal
+provider checks, subject to matching account, server, episode, preferences
+and selected file. The helper drops unused buffers within two minutes.
+It checks the length and a 4,10 kB overlap before joining the live response.
+Server failover and the optional Sony repair still see the complete raw
+byte range. The viewer can still cancel, select a saved position or seek.
+To roll back, restore the four originals and remove the two new modules
+with Kodi closed. The integration ships independently of the sync ZIP.
+
 ## Proxy sessions and wake recovery
 
 The reviewed Android and Windows SC Helper 1.21 cores expire a session 30 minutes after its last lookup. Sending the stream body does not refresh that timestamp, so cleanup can remove a session during playback and a later range/reopen can return a local 404.
