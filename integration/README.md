@@ -191,31 +191,35 @@ If the helper already calls `install_sony_playback`, update just
 To roll back, restore the files changed during installation while Kodi is closed.
 This optional helper change is separate from the SC Profile Sync ZIP.
 
-Some 1080-line recordings contain pairs of H.264 fields even when Kodi
-reports progressive video. At a splice the first weighted B picture can
-ask the decoder to release two fields from before the last reset. This can
-leave stale pictures on the Sony hardware decoder. An earlier check stopped
-after two Matroska clusters and assumed each picture advanced the reference
-number. A non-reference pair can share that number with the next reference.
+Some interlaced H.264 recordings start with a nonzero reference number
+on the reset picture (IDR). A decoder can infer missing pictures and
+discard a reference before the first picture is displayed. At the same
+splice, one or two B pictures can also try to release pairs of fields
+from before that reset. These are separate defects in the recorded headers.
 
 The helper follows the selected AVC track through successive Matroska
-clusters as Kodi reads them. It checks block headers and skips unrelated
-payloads by length. A new candidate requires a matching sequence header,
-picture parameters and an IDR reset. Both fields, the reference sequence,
-the change to weighted prediction and the exact invalid release commands
-must agree. A rejected candidate cannot resume without a fresh reset.
-Only the two release numbers change. Pictures, timestamps, audio, byte
-offsets and the source file are preserved.
+clusters. It checks the parameter sets, field order, reference sequence,
+switch to weighted prediction and exact release commands. A disposable
+pair can share its number with the next reference. For a longer lead-in
+the first invalid release is redirected to an obsolete pair. For a short
+lead-in both invalid releases must be present. The helper replaces them
+with empty marking lists and writes equivalent prediction defaults
+explicitly, keeping the header length and coded picture data intact.
 
-Inspection adds no network requests and retains at most one unfinished
-element between consecutive HTTP ranges. The parser limits individual
-track descriptions and candidate pictures to 1,05 MB each.
-A discontinuous read can replay a verified correction where the original
-bytes still match. An incomplete first read through a release is never
-patched retroactively. Unsupported tracks and unsafe layouts pass through.
-Only the active Stream Cinema session is eligible. Server failover compares
-the original data. Manual playback and Up Next use the same path without
-seeking, displaying the timeline or changing resume and subtitle settings.
+For a response running to the end of the file, the helper can hold a
+matching opening until the complete pattern is verified (up to 1,05 MB).
+It starts the IDR at zero and shifts subsequent paired field numbers by
+the same amount modulo 512. A new reset requires fresh validation.
+Unrecognized field layouts stop this adjustment. Timestamps, audio,
+byte offsets and the original file are unchanged.
+
+Inspection adds no network requests. Finite probes never start a new
+numbering sequence. The original single-release repair can still follow
+consecutive ranges across an unfinished block. A seek can replay known
+header changes where the original bytes match. Only the active session
+keeps a compact index in memory. Server failover compares the original
+data. Manual playback and Up Next use the same path without seeking,
+displaying the timeline or changing resume and subtitle settings.
 
 ## Clear hidden text subtitles in Amber on Android
 

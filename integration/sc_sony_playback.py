@@ -1,7 +1,11 @@
 """Repair a broken PAFF H.264 splice before Kodi feeds the Sony decoder."""
 
+from array import array
+from bisect import bisect_left
 import io
 import json
+import threading
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 
@@ -67,7 +71,7 @@ def _header(pos, end):
     return tag, start, start + size
 
 
-def _scan(found):
+def _scan(reader):
     """Follow EBML offsets in order. Never search compressed bytes for signatures."""
     tag, _, pos = yield from _header(0, 1 << 60)
     _check(tag == 0x1a45dfa3)
@@ -78,7 +82,8 @@ def _scan(found):
         _check(tag == 0xec)
     end, pos = pos, start
     track = None
-    opening = _Opening()
+    opening = reader.opening
+    origin = 0
     while pos < end:
         tag, start, pos = yield from _header(pos, end)
         if tag == 0x1654ae6b:
@@ -100,21 +105,35 @@ def _scan(found):
                 continue
             _check(header + 3 < cursor - a and not head[header + 2] & 6)
             a += header + 3
-            # A fresh splice must start with this encoder's exact SPS packet.
-            # Ordinary pictures cost only their block header, no payload copy.
             starts = head[header + 3:].startswith(_FIRST_NAL)
-            if not opening.active:
-                if not starts or cursor - a < len(_LEAD) or (yield a, len(_LEAD)) != _LEAD:
-                    continue
+            if starts and cursor - a >= len(_LEAD):
+                starts = (yield a, len(_LEAD)) == _LEAD
+                if starts:
+                    origin = 0  # Never carry a frame number offset across resets.
+            if not (opening.active or starts or origin):
+                continue
             if cursor - a > _MAX_ELEMENT:
                 opening.reset()
+                origin = 0
                 continue
             picture = yield a, cursor - a
-            patch = opening.feed(picture, starts)
+            if origin:
+                try:
+                    reader.numbers.extend(_following(picture, a, origin))
+                except (ValueError, IndexError):
+                    origin = 0  # Unknown parameter sets or field layout.
+            else:
+                verified = opening.feed(picture, starts, a)
+                if verified:
+                    # No late edits if the first field went out in a prior range.
+                    if reader.normalize and opening.paired and opening.first >= reader.position:
+                        origin = opening.origin
+                        reader.numbers.extend(opening.numbers)
+                        reader.patches.extend(opening.releases)
+                    elif len(opening.releases) == 1:
+                        reader.patches.extend(opening.releases)
+                    opening.reset()
             del picture
-            if patch:
-                offset, old, new = patch
-                found((a + offset, old, new))
 
 
 def _units(data, start, end):
@@ -148,21 +167,29 @@ class _Bits:
         self.pos += zeros
         return self.take(zeros + 1) - 1
 
-    def _weighted_lists(self, is_b):
+    def _weighted_lists(self, is_b, neutral=False):
         if is_b:
             self.take()  # direct_spatial_mv_pred_flag
+        # Record where the default list counts and chroma weights can be
+        # made explicit without changing the predictions.
+        count_at = self.pos
         _check(not self.take())  # default number of active references
         # Exactly two short-term list modifications on L0, none on L1.
         _check(self.take() and self.ue() == 0 and self.ue() == (5 if is_b else 3)
                and self.ue() == 0 and self.ue() == 0 and self.ue() == 3)
         if is_b:
             _check(not self.take())
-        _check(self.ue() <= 7 and self.ue() <= 7)
-        for _ref in range(4 if is_b else 2):
-            for count in (2, 4):  # luma, chroma (signed values have the same code lengths)
-                if self.take():
+        _check(self.ue() <= 7 and self.ue() <= (0 if neutral else 7))
+        chroma = []
+        for ref in range(4 if is_b else 2):
+            for count in (2, 4):  # luma, chroma
+                if neutral and count == 4 and ref < 2:
+                    chroma.append(self.pos)
+                    _check(not self.take())
+                elif self.take():
                     for _ in range(count):
                         self.ue()
+        return count_at, chroma
 
     def marking(self, slice_type):
         # An intra-coded top field (all-I slice type 7) has no prediction lists.
@@ -176,9 +203,70 @@ class _Bits:
         _check(self.ue() == 0 and b'\x00\x00\x03' not in self.raw[:(self.pos + 7) // 8])
         return offset, (first, second)
 
+    def neutral_release(self, origin):
+        """Remove two impossible releases without moving any coded picture bits."""
+        # One B slice in this field: type 6 -> 1 (-2 bits). Explicit counts
+        # (+6) and two default chroma weight/offset pairs (+16) replace the
+        # two MMCO 1 commands (-20). Keep adaptive marking and its terminator.
+        _check(self.bits[:15] == '010000011001111')
+        count, (u, v) = self._weighted_lists(True, neutral=True)
+        end = self.pos
+        _check(self.take() and [self.ue() for _ in range(5)] == [1, 14, 1, 13, 0])
+        n = (self.pos + 7) // 8
+        s = self.bits
+        frame = (int(s[15:24], 2) - origin) % 512
+        neutral = '101010101'  # flag, signed (1, 0) twice, denominator zero
+        out = (s[:9] + '0101' + format(frame, '09b') + s[24:count] + '1010010'
+               + s[count + 1:u] + neutral + s[u + 1:v] + neutral + s[v + 1:end]
+               + '11' + s[self.pos:n * 8])
+        _check(len(out) == 8 * n)
+        new = int(out, 2).to_bytes(n, 'big')
+        _check(b'\x00\x00\x03' not in self.raw[:n + 2]
+               and b'\x00\x00' not in new + self.raw[n:n + 2])
+        return bytes(self.raw[:n]), new
+
+
+def _number(bits, pos, origin):
+    """Shift a 9-bit frame_num, preserving all other bits in the two bytes."""
+    byte, shift = divmod(bits.pos, 8)
+    frame = bits.take(9)
+    if origin is None:
+        origin = frame
+    old = bytes(bits.raw[byte:byte + 2])
+    delta = (frame ^ ((frame - origin) % 512)) << (7 - shift)
+    new = (int.from_bytes(old, 'big') ^ delta).to_bytes(2, 'big')
+    # In these single-slice fields the preceding PPS id ends in a one and
+    # the next bit is field_pic_flag=1, so no escape byte can be introduced.
+    return frame, (pos + byte, old, new)
+
+
+def _following(data, base, origin):
+    """Validate a whole field pair before changing either field."""
+    units = _units(data, 0, len(data))
+    kinds = [t for t, _, _ in units if t != 6]
+    _check(kinds in ([1, 1], [7, 8, 1, 1]))
+    changes = []
+    for kind, a, b in units:
+        if kind in (7, 8):
+            _check(data[a:b] == (_SPS if kind == 7 else _WEIGHTED))
+        if kind != 1:
+            continue
+        bits = _Bits(data, a, b)
+        _check(bits.take(8) in (0x01, 0x41) and bits.ue() == 0
+               and bits.ue() in (0, 1, 2, 5, 6, 7) and bits.ue() == 0)
+        frame, patch = _number(bits, base + a, origin)
+        _check(bits.take(2) == 2 + len(changes))
+        poc = bits.take(8)
+        if changes:
+            _check(frame == first and poc == (top + 1) % 256)
+        else:
+            first, top = frame, poc
+        changes.append(patch)
+    return changes
+
 
 class _Opening:
-    """Track paired fields from a verified reset to the first weighted B picture."""
+    """Require the full run of invalid releases after a verified reset."""
 
     def __init__(self):
         self.reset()
@@ -188,16 +276,20 @@ class _Opening:
         self.references = 0
         self.next_frame = None
         self.weighted = None
+        self.first = self.origin = 0
+        self.paired = True
+        self.numbers = []
+        self.releases = []
 
-    def feed(self, data, starts):
+    def feed(self, data, starts, base):
         try:
-            return self._picture(data, starts)
+            return self._picture(data, starts, base)
         except (ValueError, IndexError):
             # Reject the entire candidate. Only a fresh verified IDR can restart it.
             self.reset()
             return None
 
-    def _picture(self, data, starts):
+    def _picture(self, data, starts, base):
         units = _units(data, 0, len(data))
         kinds = [t for t, _, _ in units if t != 6]
         initial = starts and kinds == [7, 8, 5, 1]
@@ -205,7 +297,10 @@ class _Opening:
         if initial:
             self.reset()
             self.active = True
+            self.first = base
         _check(self.active)
+        if base + len(data) - self.first > _MAX_ELEMENT:
+            self.paired = False  # Only the original release fix can still apply.
         if initial or recovery:
             _check(units[0][0] == 7 and units[1][0] == 8)
             _check(data[units[0][1]:units[0][2]] == _SPS)
@@ -225,23 +320,34 @@ class _Opening:
             _check(bits.ue() == 0)
             typ = bits.ue()
             _check(bits.ue() == 0)
-            frame = bits.take(9)
+            frame, number = _number(bits, base + a, None if idr else self.origin)
             _check(bits.take(2) == 2 + bottom)
             if idr:
-                self.next_frame = frame
+                self.origin = self.next_frame = frame
                 _check(bits.ue() == 24000)
             _check(frame == self.next_frame)
-            bits.take(8)  # pic_order_cnt_lsb
+            poc = bits.take(8)
+            if bottom:
+                self.paired &= poc == (top + 1) % 256
+            else:
+                top = poc
             _check(typ == (7 if recovery and not bottom else expected))
+            if typ == 6 and not bottom and (self.releases or self.references in (3, 4)):
+                # For a two- or three-reference lead both initial B pictures
+                # name missing pairs. Require both before committing either.
+                old, new = bits.neutral_release(self.origin)
+                self.releases.append((base + a, old, new))
+                continue  # frame_num is included in the replacement above
+            if self.origin and self.paired:
+                self.numbers.append(number)
             if self.weighted and not bottom:
                 offset, pair = bits.marking(typ)
                 if typ in (5, 7):
                     _check(pair == (2, 1))
                 else:
-                    # N-7 predates the IDR, N-4 is available, and the next
-                    # B picture (N+2) will no longer refer before the IDR.
-                    _check(pair == (14, 13) and self.references < 7 <= self.references + 2)
-                    target = a, offset
+                    _check(pair == (14, 13) and self.references in (5, 6))
+                    pos, old, new = _correction(data, a, offset)
+                    self.releases.append((base + pos, old, new))
 
         # A non-reference pair does not consume a frame_num. Both fields
         # and the following reference must agree, including at the wrap.
@@ -249,9 +355,11 @@ class _Opening:
             self.next_frame = (frame + 1) % 512
             self.references += 1
         if self.weighted == 6:
-            self.reset()
-            return _correction(data, *target)
-        if self.weighted == 5:
+            if self.references >= 6:
+                self.active = False
+                return True
+            self.weighted = 5
+        elif self.weighted == 5:
             self.weighted = 6
         elif kinds[-1] == 8:
             _check(units[-1][0] == 8 and data[units[-1][1]:units[-1][2]] == _WEIGHTED)
@@ -277,15 +385,24 @@ def _correction(data, start, bit):
 
 
 class _Inspector:
-    def __init__(self):
+    def __init__(self, normalize=False):
+        self.normalize = normalize
+        self.opening = _Opening()
+        self.position = 0
         self.patches = []
-        self.walk = _scan(self.patches.append)
+        self.numbers = []
+        self.walk = _scan(self)
         self.request = next(self.walk)
 
     def through(self, stop, take):
         """Inspect only elements starting in the bytes about to be delivered."""
         try:
-            while self.request[0] < stop:
+            # Hold the first field only for this exact reset, only within a
+            # bounded prefix of the same upstream request. Never issue a GET.
+            while self.request[0] < stop or (
+                    self.normalize and self.opening.active and self.opening.paired
+                    and self.opening.first >= self.position
+                    and sum(self.request) <= self.opening.first + _MAX_ELEMENT):
                 start, length = self.request
                 data = take(start, length)
                 _check(len(data) == length)
@@ -314,10 +431,39 @@ def _current(handle):
 
 def _resume(entry, bounds):
     saved = getattr(entry, 'sony_continuation', None)
-    if saved and saved[:2] == (bounds[2], bounds[0]):
-        entry.sony_continuation = None
-        return saved[2:]
-    return None
+    if not saved or saved[0] != bounds[2]:
+        return None
+    size, position, inspector, tail = saved
+    if inspector.normalize:
+        # Keep the checkpoint available while Kodi makes isolated byte probes.
+        if bounds[1] + 1 != size or not 0 < bounds[0] <= inspector.request[0]:
+            return None
+    elif position != bounds[0]:
+        return None
+    entry.sony_continuation = None
+    return inspector, tail
+
+
+class _NumberLog:
+    """Compact per-stream index for seeks. Do not retain video or decoded frames."""
+
+    def __init__(self, size):
+        self.size = size
+        self.positions = array('Q')
+        self.words = bytearray()
+
+    def add(self, changes):
+        for pos, old, new in changes:
+            if not self.positions or self.positions[-1] < pos:
+                self.words.extend(old + new)
+                self.positions.append(pos)
+
+    def range(self, start, stop, count=None):
+        end = len(self.positions) if count is None else count
+        for i in range(bisect_left(self.positions, max(0, start - 1), 0, end),
+                       bisect_left(self.positions, stop, 0, end)):
+            j = i * 4
+            yield self.positions[i], self.words[j:j + 2], self.words[j + 2:j + 4]
 
 
 class _StreamReader:
@@ -329,7 +475,20 @@ class _StreamReader:
         self.entry = entry
         self.log = log
         self.pending = bytearray()
-        self.inspector, self.tail = continuation or (_Inspector() if not self.position else None, b'')
+        # A finite probe can end halfway through a field. Do not start a
+        # frame-number sequence unless the response runs to the end of the file.
+        full = self.end + 1 == self.size
+        self.inspector, self.tail = continuation or (
+            _Inspector(full) if not self.position else None, b'')
+        self.index = getattr(entry, 'sony_numbers', None)
+        if self.index and self.index.size != self.size:
+            self.index = None
+        self.replay = self.index if self.position or not full else None
+        self.known = len(self.index.positions) if self.replay else 0
+        if not self.position and full:
+            self.entry.sony_numbers = self.index = None
+            self.entry.sony_continuation = None
+            self.entry.sony_corrections = self.size, ()
         # A fresh full stream must prove each patch again. Only byte-range
         # replays may reuse a previous result, subject to the original bytes.
         size, patches = getattr(entry, 'sony_corrections', (None, ()))
@@ -344,6 +503,16 @@ class _StreamReader:
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        if (self.inspector and self.inspector.normalize and self.position
+                and self.position <= self.end and self.index is not None
+                and self.entry.sony_numbers is self.index):
+            # A seek may overlap buffered data. Replay the known bytes, then
+            # continue from the last parsed block without scanning for markers.
+            self.entry.sony_continuation = self.size, self.position, self.inspector, self.tail
+            self.inspector = None
         self.response.close()
 
     def _remember(self, patch):
@@ -386,7 +555,7 @@ class _StreamReader:
     def read(self, amount=-1):
         if amount == 0:
             return b''
-        if not self.inspector and not self.pending and not self.apply:
+        if not self.inspector and not self.pending and not self.apply and not self.replay:
             return self.response.read(amount)
         if amount is None or amount < 0:
             self.pending.extend(self.response.read(amount))
@@ -396,8 +565,18 @@ class _StreamReader:
         count = min(amount, len(self.pending))
         stop = self.position + count
         if self.inspector and count:
+            self.inspector.position = self.position
             more = self.inspector.through(stop, self._take)
             self.tail = b''
+            changes = self.inspector.numbers
+            if changes:
+                if not self.index:
+                    self.entry.sony_numbers = self.index = _NumberLog(self.size)
+                    if self.log:
+                        self.log('Normalized Sony H.264 frame numbers from the verified reset')
+                self.index.add(changes)
+                self.apply.extend(p for p in changes if p[0] >= self.position)
+                changes.clear()
             for patch in self.inspector.patches:
                 self._remember(patch)
             self.inspector.patches.clear()
@@ -406,6 +585,8 @@ class _StreamReader:
             elif stop == self.end + 1 < self.size:
                 self.entry.sony_continuation = self.size, stop, self.inspector, b''
 
+        if self.replay:
+            self.apply.extend(self.replay.range(self.position, stop, self.known))
         if self.apply:
             for pos, old, new in self.apply:
                 left, right = max(0, self.position - pos), min(len(old), stop - pos)
@@ -436,10 +617,16 @@ def install_sony_playback(server, log=None):
     if not hasattr(original, upstream):
         return
 
+    # The wake registry retains many old handles. Keep the replay index for
+    # only the current playback, even during long Up Next sessions.
+    active = None
+    lock = threading.Lock()
+
     class SonyHandler(original):
         _sc_sony_playback = True
 
         def _sony_open(self, session, headers):
+            nonlocal active
             response = getattr(super(), upstream)(session, headers)
             path = urlsplit(self.path).path
             if response is None or self.command != 'GET' or not path.startswith('/stream/'):
@@ -449,10 +636,18 @@ def install_sony_playback(server, log=None):
             bounds = _bounds(response)
             if not entry or not bounds or not _current(handle):
                 return response
-            continuation = _resume(entry, bounds)
+            with lock:
+                if active is None or active.source is not entry:
+                    active = SimpleNamespace(source=entry)
+                entry = active
+                continuation = _resume(entry, bounds)
             if bounds[0] and not continuation:
                 size, patches = getattr(entry, 'sony_corrections', (None, ()))
-                if size != bounds[2] or not any(p <= bounds[1] and p + len(b) > bounds[0] for p, b, _ in patches):
+                index = getattr(entry, 'sony_numbers', None)
+                has_numbers = (index and index.size == bounds[2]
+                               and next(index.range(bounds[0], bounds[1] + 1), None))
+                if not has_numbers and (size != bounds[2] or not any(
+                        p <= bounds[1] and p + len(b) > bounds[0] for p, b, _ in patches)):
                     return response
             return _StreamReader(response, bounds, entry, log, continuation)
 
