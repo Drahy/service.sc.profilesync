@@ -181,6 +181,40 @@ Each active request holds its session until it exits, including overlapping rang
 
 Recovery requires a working Stream Cinema account session, network access and an item registered by this helper process before sleep. If a resolve fails while Stream Cinema or Profile Sync is refreshing the account token, it briefly waits for the changed token and retries once. It cannot recover handles created before this integration was activated or after the helper itself has restarted and changed port; an expired login requires normal Stream Cinema reauthentication. It does not handle unrelated upstream stream errors. The companion integration must be reapplied to a reviewed helper update and is not included in the released profile-sync ZIP.
 
+## Choose a sustainable Kra stream and recover from repeated stalls
+
+For Stream Cinema 2.6.10.3+k19 with SC Helper 1.22.1 and the server
+integration below, back up `resources/lib/gui/item.py`,
+`resources/lib/services/player.py` and the helper's `server_failover.py`
+under their own filenames in one directory. Run
+`python patch_adaptive_streams.py ORIGINAL PREPARED` and review the three
+outputs. Deploy them to their original locations together and restart Kodi.
+Where the optional Up Next preload is wanted, apply that integration first.
+The generator embeds the shared policy in the existing GUI module so the
+resolver, background service and preview need no new Android files. Profile
+Sync and Up Next packages and settings stay unchanged.
+
+Automatic selection preserves the configured language, codec exclusions and
+other filters. It prefers the highest ranked eligible stream within 80% of
+the local speed test and the configured bitrate cap. With no measurement it
+uses the explicit cap, if any. If no known rate fits, it prefers the lightest
+eligible version in the same language. A manual selection bypasses the policy.
+
+After an alternate-server check, a five-second grace period precedes monitoring
+for two new stalls of at least 1.5 seconds within a minute or a continuous
+six-second stall. A nearly empty cache alone does not count. A worker can
+make one replacement request per automatic playback, limited to a Czech
+audio track with subtitles off. It rechecks the active session, account,
+filters and episode, excludes the last 75 seconds and requires at least a
+30% bitrate reduction within the budget. The replacement needs a matching
+frame rate, a duration within 0.5% and ten seconds, and a Czech audio track
+in both the catalogue and the first 131,07 kB of the Matroska header.
+Pauses, seeks, Stop or a different item cancel pending work. The player
+opens the verified version at the latest timestamp. Reopening can briefly
+interrupt playback and small differences in editing can shift a scene.
+The new version cannot trigger a second quality change in the same playback.
+No provider address, credentials or playback history are added to logs.
+
 ## Switch Kra servers during buffering
 
 On the reviewed SC Helper 1.22.1 Kodi build, check and apply

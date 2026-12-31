@@ -16,6 +16,17 @@ TRANSFER_ERRORS = (OSError, HTTPException, ValueError)
 RETRY_DELAYS = (20, 60)
 
 
+def _signal_edge(handle, server):
+    """Let Stream Cinema watch this handle for *new* stalls after a server check."""
+    try:
+        import xbmcgui
+        win = xbmcgui.Window(10000)
+        if win.getProperty('SC.adaptive.automatic') == handle:
+            win.setProperty('SC.adaptive.edge', json.dumps([handle, server, time.monotonic()]))
+    except Exception:
+        pass  # The optional observer must never affect the byte stream.
+
+
 class _TemporaryFailure(Enum):
     SLOW = 'too slow'
     UNAVAILABLE = 'unavailable'
@@ -275,9 +286,11 @@ def install_server_failover(server, get_token, log=None, playback_state=kodi_pla
                                              (start, end, size), overlap, minimum_speed)
                     if isinstance(result, tuple):
                         entry.failover_done = True
+                        _signal_edge(handle, entry.server)
                         return result
                     if active() is not None and self.session_manager.get(handle) is session:
                         _record_failure(entry, result, clock(), log)
+                        _signal_edge(handle, entry.server)
                     return None
                 finally:
                     entry.lock.release()
