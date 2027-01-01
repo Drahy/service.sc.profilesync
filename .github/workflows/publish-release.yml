@@ -2,8 +2,17 @@ name: Publish Kodi release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+    paths:
+      - addon.xml
+      - service.py
+      - sync_now.py
+      - resources/**
+      - integration/sc_navigation.py
+      - repo/addons.xml
   workflow_dispatch:
     inputs:
       tag:
@@ -24,7 +33,8 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - name: Check the version tag
+      - name: Check the requested tag
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         shell: bash
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -32,12 +42,26 @@ jobs:
             exit 1
           fi
 
-      - name: Check out the tagged release
+      - name: Check out the release commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Require a new package for changes on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          version=$(python3 -c 'from xml.etree import ElementTree as ET; print(ET.parse("addon.xml").getroot().get("version"))')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if git rev-parse --verify --quiet "refs/tags/v$version" >/dev/null && [[ "$(git rev-list -1 "refs/tags/v$version")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Version $version is already published. Bump the addon and rebuild its feed."
+            exit 1
+          fi
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          python3 -m pip install -r requirements-dev.txt
+          python3 -m pytest -q tests
 
       - name: Verify the Kodi feed and prepare release assets
         shell: bash
@@ -81,6 +105,15 @@ jobs:
               with ZipFile(package) as archive:
                   if archive.testzip() or archive.read(f'{name}/addon.xml') != manifest.read_bytes():
                       raise SystemExit(f'Invalid package or outdated manifest for {name}')
+                  if name == service and Path('tools/build_sc_links.py').exists():
+                      from io import BytesIO
+                      from tools.build_repository import build
+                      rebuilt = build('.', destination / 'rebuilt')[package.relative_to('repo').as_posix()]
+                      with ZipFile(BytesIO(rebuilt)) as source:
+                          if source.namelist() != archive.namelist() or any(
+                              source.read(member) != archive.read(member) for member in source.namelist()
+                          ):
+                              raise SystemExit('Rebuild the feed with the current service and navigation files')
               names = (package.name, f'{repository}.zip') if name == repository else (package.name,)
               for filename in names:
                   (destination / 'assets' / filename).write_bytes(data)
@@ -93,6 +126,16 @@ jobs:
               raise SystemExit(f'Missing changelog entry for {tag}')
           (destination / 'notes.md').write_text(section[1].strip() + '\n', encoding='utf-8')
           PY
+
+      - name: Tag the verified commit on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
 
       - name: Verify or publish the GitHub release
         shell: bash

@@ -48,6 +48,8 @@ def test_duplicate_real_monitor_callbacks_start_only_one_transition(tmp_path, mo
     import pytest
     from integration import sc_continuous_resume as resume
 
+    if not os.environ.get('APPDATA'):
+        pytest.skip('Reviewed Stream Cinema monitor is not installed')
     monitor_file = Path(os.environ['APPDATA']) / 'Kodi/addons/plugin.video.stream-cinema/resources/lib/services/monitor.py'
     if not monitor_file.exists():
         pytest.skip('Reviewed Stream Cinema monitor is not installed')

@@ -24,6 +24,13 @@ def test_feed_packages_are_deterministic_and_contain_only_public_addon_files(tmp
         with zipfile.ZipFile(io.BytesIO(first[path])) as archive:
             assert archive.testzip() is None
             assert ET.fromstring(archive.read(identifier + "/addon.xml")).get("version") == version
+            if identifier == "service.sc.profilesync":
+                assert archive.read(identifier + "/resources/lib/sc_navigation.py") == (
+                    root / "integration/sc_navigation.py").read_bytes()
+                assert archive.read(identifier + "/resources/lib/sc_browse.py") == (
+                    root / "resources/lib/sc_browse.py").read_bytes()
+                assert ("SC-Profile-Sync/" + version).encode() in archive.read(identifier + "/resources/lib/kra.py")
+                assert "## " + version + " " in (root / "CHANGELOG.md").read_text(encoding="utf-8")
             for name in archive.namelist():
                 assert name.startswith(identifier + "/")
                 assert not any(

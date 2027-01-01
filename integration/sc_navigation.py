@@ -18,6 +18,7 @@ from resources.lib.common import episode_return
 
 
 RESTORE_PARAMETER = 'navigation_restore'
+SC_INTEGRATION_API = 1
 VIDEO_WINDOW = 10025
 FULLSCREEN_VIDEO = 12005
 RETRY_PROPERTY = 'SC.navigation.restore.transient'
@@ -90,6 +91,18 @@ def restoring_uri(uri):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ''))
 
 
+def is_menu(uri):
+    """A Last Seen action can also have url=/, but it is a child directory."""
+    folder = safe_folder(uri)
+    if not folder or urlsplit(folder).path not in ('', '/'):
+        return False
+    args = route_args(folder)
+    return args.get('url', '/') == '/' and not (set(args) - {'url'})
+
+
+MENU_URI = restoring_uri(episode_return.folder_uri({'url': '/'}))
+
+
 def item_key(uri):
     canonical = canonical_uri(uri)
     if not canonical:
@@ -127,6 +140,7 @@ class NavigationRecovery:
             self.state['checkpoint'] = self._target_checkpoint(target)
         self.started = time.monotonic()
         self.issued = False
+        self.menu_origin = None
         self.deadline = None
         self.retry_count = 0
         self.retry_at = None
@@ -184,7 +198,7 @@ class NavigationRecovery:
         self.state['checkpoint'] = updated
         self.pending, self.issued, self.force_entry = True, False, True
         self.started = time.monotonic() - self.START_DELAY
-        self.restore()
+        self.restore(replace_origin=folder)
         return True
 
     def _read(self):
@@ -228,6 +242,7 @@ class NavigationRecovery:
         self.wake_serial, self.sleeping, self.last_tick = serial, sleeping, now
         if not woke or sleeping:
             return
+        self.menu_origin = None
         self.sync_guard = None
         self.sync_revision = self._revision()
         xbmcgui.Window(10000).clearProperty(episode_return.INSIDE_PROPERTY)
@@ -391,6 +406,7 @@ class NavigationRecovery:
                 self._update(checkpoint)
 
     def _finish_restore(self):
+        self.menu_origin = None
         xbmcgui.Window(10000).clearProperty(RETRY_PROPERTY)
         self.retry_at = None
         self.retry_count = 0
@@ -444,6 +460,7 @@ class NavigationRecovery:
             home.clearProperty(episode_return.REQUEST_PROPERTY)
             return False
         home.clearProperty(episode_return.REQUEST_PROPERTY)
+        self.menu_origin = None
         self.sync_guard = None
         self.sync_revision = self._revision()
         self.state['checkpoint'] = self._target_checkpoint(target)
@@ -496,7 +513,7 @@ class NavigationRecovery:
         home.clearProperty(resume_browse.FOCUS_PROPERTY)
         return index is not None
 
-    def restore(self):
+    def restore(self, replace_origin=None):
         now = time.monotonic()
         if self.monitor.is_DPMS or self.monitor.is_screensaver:
             return
@@ -517,6 +534,9 @@ class NavigationRecovery:
         raw_folder = gui_label('Container.FolderPath')
         current = safe_folder(raw_folder)
         if not self.issued:
+            if replace_origin and (window_id != VIDEO_WINDOW or current != replace_origin):
+                self._finish_restore()
+                return
             if self.webshare_origin and raw_folder != self.webshare_origin:
                 self._finish_restore()
                 return
@@ -535,10 +555,33 @@ class NavigationRecovery:
             self._save()
             self.issued = True
             self.deadline = now + self.RESTORE_TIMEOUT
-            if self.webshare_origin and window_id == VIDEO_WINDOW:
+            if (self.webshare_origin or replace_origin) and window_id == VIDEO_WINDOW:
                 xbmc.executebuiltin('Container.Update("%s",replace)' % restoring_uri(checkpoint['folder']))
-            else:
+            elif is_menu(checkpoint['folder']):
                 xbmc.executebuiltin('ActivateWindow(videos,"%s",return)' % restoring_uri(checkpoint['folder']))
+            elif window_id == VIDEO_WINDOW and is_menu(current):
+                # A fresh entry already has the addon root on Kodi's stack.
+                # Back reloads that root with the initial redirect consumed.
+                xbmcgui.Window(10000).setProperty(episode_return.INSIDE_PROPERTY, '1')
+                xbmc.executebuiltin('Container.Update("%s")' % restoring_uri(checkpoint['folder']))
+            else:
+                # Kodi's return flag returns to the previous window. Establish a
+                # real SC parent first, then push the restored list on its stack.
+                self.menu_origin = (window_id, raw_folder)
+                xbmc.executebuiltin('ActivateWindow(videos,"%s",return)' % MENU_URI)
+            return
+        if self.menu_origin is not None:
+            if now > self.deadline:
+                self._finish_restore()
+                return
+            if window_id == VIDEO_WINDOW and is_menu(raw_folder) and route_args(raw_folder).get(RESTORE_PARAMETER) == '1':
+                self.menu_origin = None
+                self.deadline = now + self.RESTORE_TIMEOUT
+                xbmcgui.Window(10000).setProperty(episode_return.INSIDE_PROPERTY, '1')
+                xbmc.executebuiltin('Container.Update("%s")' % restoring_uri(checkpoint['folder']))
+            elif ((window_id, raw_folder) != self.menu_origin
+                  and not (window_id == VIDEO_WINDOW and (not raw_folder or is_menu(raw_folder)))):
+                self._finish_restore()
             return
         if self.retry_at is not None or xbmcgui.Window(10000).getProperty(RETRY_PROPERTY):
             home = xbmcgui.Window(10000)

@@ -27,6 +27,8 @@ def build(root, output):
     for path in (root / "resources").rglob("*"):
         if path.is_file() and path.suffix in (".py", ".xml", ".po", ".png", ".jpg") and "__pycache__" not in path.parts:
             service_files[path.relative_to(root).as_posix()] = path.read_bytes()
+    # Loaded only from Stream Cinema's optional adapter in its own interpreter.
+    service_files["resources/lib/sc_navigation.py"] = (root / "integration/sc_navigation.py").read_bytes()
     definitions = [
         (ET.fromstring(service_files["addon.xml"]), service_files),
         (

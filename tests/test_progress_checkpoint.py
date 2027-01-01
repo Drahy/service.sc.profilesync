@@ -41,6 +41,8 @@ def test_completed_invalid_and_closed_checkpoints_never_write():
 def test_player_patch_is_compatible_with_reviewed_fixture():
     from pathlib import Path
     import os
+    if not os.environ.get('APPDATA'):
+        return
     player = Path(os.environ['APPDATA']) / 'Kodi/addons/plugin.video.stream-cinema/resources/lib/services/player.py'
     if not player.exists():
         return
@@ -51,12 +53,16 @@ def test_player_patch_is_compatible_with_reviewed_fixture():
     assert 'self._close_progress_checkpoint()' in patched
 
 
-def test_patched_player_checkpoints_and_keeps_completion_clear():
+def test_patched_player_checkpoints_and_keeps_completion_clear(monkeypatch):
     import ast
     import os
+    import sys
     from pathlib import Path
     import pytest
+    from integration.sc_adaptive_streams import SCAdaptive
 
+    if not os.environ.get('APPDATA'):
+        pytest.skip('Reviewed Stream Cinema player is not installed')
     player = Path(os.environ['APPDATA']) / 'Kodi/addons/plugin.video.stream-cinema/resources/lib/services/player.py'
     if not player.exists():
         pytest.skip('Reviewed Stream Cinema player is not installed')
@@ -66,9 +72,11 @@ def test_patched_player_checkpoints_and_keeps_completion_clear():
     methods = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     module = ast.Module(body=[ast.ClassDef(name='PlayerHarness', bases=[], keywords=[], body=methods, decorator_list=[])],
                         type_ignores=[])
-    scope = {'get_setting_as_bool': lambda _: False, 'debug': lambda _: None}
+    monkeypatch.setitem(sys.modules, 'xbmc', SimpleNamespace())
+    scope = {'get_setting_as_bool': lambda _: False, 'debug': lambda _: None, 'SCAdaptive': SCAdaptive}
     exec(compile(ast.fix_missing_locations(module), '<player integration>', 'exec'), scope)
     p = scope['PlayerHarness']()
+    p.win = SimpleNamespace(getProperty=lambda _: '')
     saved = []
     clock = [0]
     p._progress_checkpoint = ProgressCheckpoint(SimpleNamespace(set_watched=saved.append), clock=lambda: clock[0])

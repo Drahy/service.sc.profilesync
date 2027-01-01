@@ -17,7 +17,7 @@ Requires Kodi 21 or newer, Stream Cinema `plugin.video.stream-cinema` 2.6.7.1 or
 
 For live Stream Cinema cache refresh and exact Last seen season/episode navigation, use the matching repaired SC build with the [SC integration](integration/README.md). The repository installs and updates **SC Profile Sync only**; it does not replace Stream Cinema, install unrelated skin changes or patch another addon's source automatically. Stream Cinema and Up Next must be available from their own repositories or installed beforehand.
 
-The latest optional SC integration also returns to the last available shared episode after Kodi startup, a fresh addon entry or wake, with that episode selected for manual playback. Browsing menus does not discard its separate local episode checkpoint. Install the integration files explicitly on each device; sharing viewing history does not distribute source patches.
+The optional SC integration selects the latest shared episode after startup, a fresh addon entry or wake. Back returns to the Stream Cinema menu after automatic recovery. Manual navigation still follows the folders you opened. Browsing menus preserves the episode checkpoint. From 0.1.12, install the [optional navigation and history adapters](integration/README.md#navigation-and-history-updates) once per compatible Stream Cinema installation. Subsequent Profile Sync packages supply those modules on restart. The service never writes into Stream Cinema.
 
 The optional integration also lets continuous playback through Up Next start an unfinished episode from the beginning after a five-second resume choice. Choose its saved time to resume, or cancel with Back/Stop. Manual playback keeps its existing behavior. This provider-side addition does not modify the official Up Next package.
 
@@ -77,6 +77,6 @@ Run `python tools/build_repository.py` to generate deterministic, allowlisted ad
 
 1. Update the addon version, User-Agent and [changelog](CHANGELOG.md), then run the tests and build script.
 2. Commit the source and generated feed together. Preserve existing versioned packages.
-3. Push the release commit to `main`, then create and push its `v<version>` tag. The Publish Kodi release workflow validates the feed and publishes the service ZIP, repository ZIP, stable `repository.drahy.scprofilesync.zip` alias and SHA-256 checksums. Release notes come from that version's changelog entry. The workflow verifies previously published assets without replacing them.
+3. Push the release commit to `main`. The Publish Kodi release workflow runs the tests, verifies the packaged source and feed, creates the matching `v<version>` tag and publishes the service ZIP, repository ZIP, stable `repository.drahy.scprofilesync.zip` alias and SHA-256 checksums. Release notes come from that version's changelog entry. The workflow verifies previously published assets without replacing them.
 
 The repository uses HTTPS, a SHA-256 feed checksum and versioned package URLs following [Kodi's repository format](https://kodi.wiki/view/Add-on_repositories). Never include private backups, account settings or real viewing histories in Git or release packages. See [CHANGELOG.md](CHANGELOG.md) for released changes.

@@ -2,6 +2,29 @@
 
 These small patches apply to the reviewed local Stream Cinema integration; the offline history transforms were also checked against 2.6.10.3+k19. They preserve the separate Stop, resume-completion, subtitle and quality-selection repairs already present in that build.
 
+## Navigation and history updates
+
+On a compatible build with the offline history, episode return and parent
+navigation changes below, install SC Profile Sync 0.1.12 or later. Run
+`python tools/build_sc_links.py --output <staging-directory>` in this repository.
+Back up the matching files under Stream Cinema, review their differences and
+copy the two staged files into the same relative locations. Restart Kodi when
+idle. This is a one-time step per compatible installation. Repeat it after a
+Stream Cinema update that replaces the adapters.
+
+The adapters load the matching history and navigation modules from the installed
+Profile Sync package inside the Stream Cinema interpreter. Each carries its own
+reviewed implementation for use without a compatible package. Profile Sync
+never installs or rewrites those adapters. Other optional patches below retain
+their own installation steps.
+
+On automatic recovery the video window opens the Stream Cinema menu before
+the saved directory. A fresh entry reuses the existing menu. Back then reaches
+the menu once without replaying the initial redirect. A late sync can replace
+an untouched selection while preserving its parent.
+
+## Base integration
+
 - Apply `storage.patch` and `lists.patch` within `resources/lib/common` with `git apply -p0`.
 - Copy `resources/lib/sc_bridge.py` from this repository to SC's `resources/lib/common/profile_sync.py`.
 - Apply `last-seen-browse.patch` from the SC addon root with `git apply`.
@@ -69,9 +92,9 @@ These small patches apply to the reviewed local Stream Cinema integration; the o
 
 The bridges perform local cache invalidation, safe SQLite merging and exact episode selection. They contain no cloud requests or playback commands. The profile service performs cloud operations independently and defers imports during playback.
 
-For the latest episode-return behavior, apply `episode-return.patch` after the base patches, copy `sc_navigation.py` to SC's `resources/lib/services/navigation.py`, and copy `sc_episode_return.py` to `resources/lib/common/episode_return.py`. Check and apply the patch with `git apply --check --ignore-space-change` followed by `git apply --ignore-space-change` so compatible copies with CRLF line endings are supported. These integration files are maintained separately from the service package; restart Kodi after installing them.
+For the latest episode-return behavior, apply `episode-return.patch` after the base patches, copy `sc_navigation.py` to SC's `resources/lib/services/navigation.py`, and copy `sc_episode_return.py` to `resources/lib/common/episode_return.py`. Check and apply the patch with `git apply --check --ignore-space-change` followed by `git apply --ignore-space-change` so compatible copies with CRLF line endings are supported. Use the staged adapters above in place of the two direct navigation and browsing copies to follow service releases. Restart Kodi after installation.
 
-This integration opens the last available shared Last seen season and selects its most recently played episode after at least ten seconds of actual playback, including an unfinished episode, after startup, a fresh entry into Stream Cinema, wake from sleep or selecting the show in Last Seen. It falls back to SC's completed-episode pointer when no playback timestamp exists and never starts playback. A separate durable episode checkpoint survives browsing the main menu and provides an offline fallback. Native wake callbacks queue local navigation; an interpreter suspension also rearms recovery. Normal Back navigation within Stream Cinema still reaches its menus, actions/widgets retain their original routes, and an existing player or a different addon's screen is not interrupted. A service restart within the same Kodi process does not by itself change the screen. Updating SC Profile Sync alone does not replace these Stream Cinema files.
+This integration opens the last available shared Last seen season and selects its most recently played episode after at least ten seconds of actual playback, including an unfinished episode, after startup, a fresh entry into Stream Cinema, wake from sleep or selecting the show in Last Seen. It falls back to SC's completed-episode pointer when no playback timestamp exists and never starts playback. A separate durable episode checkpoint survives browsing the main menu and provides an offline fallback. Native wake callbacks queue local navigation; an interpreter suspension also rearms recovery. Normal Back navigation within Stream Cinema still reaches its menus, actions/widgets retain their original routes, and an existing player or a different addon's screen is not interrupted. A service restart within the same Kodi process does not by itself change the screen. The service updates the code used by installed adapters without replacing Stream Cinema files.
 
 For 0.1.5, recopy the updated `sc_bridge.py` as `profile_sync.py`: repeated readers now share one independent merge snapshot for the same cached data object and reuse a Home-window handle. Revision checks still run on every read, so remote updates remain immediately visible. Loads and committed saves replace the snapshot; nested unsaved edits still merge with current remote data.
 

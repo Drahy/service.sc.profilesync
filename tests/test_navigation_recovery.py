@@ -174,6 +174,16 @@ def interrupted_session(env):
     return worker
 
 
+def finish_menu(env, worker):
+    """Kodi commits the marked home directory before the child can be pushed."""
+    assert env.context.commands[-1] == 'ActivateWindow(videos,"%s",return)' % env.module.MENU_URI
+    env.context.window, env.context.folder = 10025, env.module.MENU_URI
+    worker.restore()
+    assert env.context.commands[-1] == 'Container.Update("%s")' % env.module.restoring_uri(
+        worker.state['checkpoint']['folder'])
+    assert worker.pending
+
+
 def test_captures_exact_folder_and_item_durably(environment):
     env = environment
     worker = env.make()
@@ -232,7 +242,7 @@ def test_normal_shutdown_restores_the_exact_episode_without_playing(environment)
     assert len(env.context.commands) == 1
     assert env.context.commands[0].startswith("ActivateWindow(videos,")
     assert "PlayMedia" not in env.context.commands[0]
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = env.module.restoring_uri(worker.state["checkpoint"]["folder"])
     worker.restore()
     assert env.control.selected == 2
@@ -288,7 +298,7 @@ def test_crash_restores_identity_after_rows_move_without_playing(environment):
     assert env.context.commands[0].startswith("ActivateWindow(videos,")
     assert "navigation_restore=31" in env.context.commands[0]
     assert not any("PlayMedia" in command for command in env.context.commands)
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = env.module.restoring_uri(worker.state["checkpoint"]["folder"])
     env.context.items.insert(1, uri("/Play/123/36/0"))
     worker.restore()
@@ -300,7 +310,7 @@ def test_restore_waits_for_native_items(environment):
     env = environment
     worker = interrupted_session(env)
     worker.restore()
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = env.module.restoring_uri(worker.state["checkpoint"]["folder"])
     env.context.items = []
     worker.restore()
@@ -322,11 +332,86 @@ def test_restore_waits_through_initial_root_window(environment):
     assert len(env.context.commands) == 1
 
 
+@pytest.mark.parametrize("route, extra", [("/FGet/123/36", {"resume_episode": "8"}),
+                                            ("/", {"action": "last", "id": "last-all"}),
+                                            ("/Movies", {})])
+def test_automatic_entry_builds_a_real_sc_menu_and_never_redirects_back(environment, route, extra):
+    env = environment
+    worker = interrupted_session(env)
+    worker.state["checkpoint"]["folder"] = env.module.canonical_uri(uri(route, **extra))
+    if "resume_episode" not in extra:
+        worker.state["checkpoint"]["item"] = "/Play/456"
+        env.context.items = ["..", uri("/Play/456")]
+    worker.restore()
+    assert env.module.is_menu(env.module.MENU_URI)
+    assert sc_episode_return.prepare_entry(env.module.route_args(env.module.MENU_URI)) is None
+    env.context.updating = True
+    env.context.window, env.context.folder = 10025, env.module.MENU_URI
+    worker.restore()
+    assert len(env.context.commands) == 1
+    env.context.updating = False
+    finish_menu(env, worker)
+    env.context.folder = env.module.restoring_uri(worker.state["checkpoint"]["folder"])
+    worker.restore()
+    assert not worker.pending
+    assert env.control.selected == (2 if "resume_episode" in extra else 1)
+    env.context.folder, env.context.key = env.module.MENU_URI, uri("/", action="last", id="last-all")
+    assert not worker._after_import()
+    worker.capture()
+    assert not worker.entry_requested() and not worker.pending
+    assert len(env.context.commands) == 2
+
+
+@pytest.mark.parametrize("window,folder,playing", [(10025, uri("/Movies"), False),
+                                                   (10025, "plugin://other/", False),
+                                                   (10004, "", False), (10025, "", True)])
+def test_opening_the_menu_does_not_override_a_new_user_choice(environment, window, folder, playing):
+    env = environment
+    worker = interrupted_session(env)
+    worker.restore()
+    env.context.window, env.context.folder = window, folder
+    env.player.isPlayback = lambda: playing
+    worker.restore()
+    assert not worker.pending and worker.menu_origin is None
+    assert len(env.context.commands) == 1
+
+
+def test_menu_checkpoint_is_not_added_twice(environment):
+    worker = interrupted_session(environment)
+    worker.state["checkpoint"]["folder"] = uri("/")
+    worker.restore()
+    assert worker.menu_origin is None
+    assert len(environment.context.commands) == 1
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_optional_sc_adapters_use_the_released_modules_or_their_local_fallback(
+        environment, monkeypatch, tmp_path, available):
+    from tools.build_sc_links import build
+
+    root = Path(__file__).parents[1]
+    package = tmp_path / "resources/lib"
+    package.mkdir(parents=True)
+    if available:
+        for path in (root / 'resources/lib/sc_browse.py', root / 'integration/sc_navigation.py'):
+            (package / path.name).write_bytes(path.read_bytes())
+    else:
+        (package / "sc_navigation.py").write_text("SC_INTEGRATION_API = 0\nNavigationRecovery = None\n")
+    monkeypatch.setitem(sys.modules, 'xbmcaddon', SimpleNamespace(
+        Addon=lambda _: SimpleNamespace(getAddonInfo=lambda _: str(tmp_path))))
+    for path, code in build(root).items():
+        scope = {"__name__": "local_fallback"}
+        exec(compile(code, path, "exec"), scope)
+        name = "NavigationRecovery" if path.endswith("navigation.py") else "combined_history_response"
+        assert scope[name].__module__ == (("_profile_sync_sc_navigation" if name == "NavigationRecovery"
+                                           else "_profile_sync_sc_browse") if available else "local_fallback")
+
+
 def test_missing_item_does_not_select_a_different_episode(environment):
     env = environment
     worker = interrupted_session(env)
     worker.restore()
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = worker.state["checkpoint"]["folder"]
     env.context.items = [uri("/Play/123/36/9")]
     worker.restore()
@@ -395,7 +480,7 @@ def test_late_import_updates_only_untouched_automatic_selection(environment, mon
     worker = env.make()
     env.context.now = 4
     worker.restore()
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = env.module.restoring_uri(worker.state['checkpoint']['folder'])
     worker.restore()
     assert env.control.selected == 2
@@ -404,9 +489,10 @@ def test_late_import_updates_only_untouched_automatic_selection(environment, mon
     latest.update(url='/FGet/123/37', resume_episode='2')
     env.context.properties['sc.profile.sync.episodes'] = 'updated'
     assert worker._after_import() is (not moved)
-    assert len(env.context.commands) == (1 if moved else 2)
+    assert len(env.context.commands) == (2 if moved else 3)
     if not moved:
         assert worker.state['checkpoint']['item'] == '/Play/123/37/2'
+        assert env.context.commands[-1].endswith(',replace)')
         assert 'PlayMedia' not in env.context.commands[-1]
 
 
@@ -733,7 +819,10 @@ def test_fresh_entry_waits_for_directory_completion_before_navigation(environmen
     assert not env.context.commands
     worker.restore()
     assert len(env.context.commands) == 1
-    assert 'PlayMedia' not in env.context.commands[0]
+    assert env.context.commands[0] == 'Container.Update("%s")' % env.module.restoring_uri(
+        worker.state['checkpoint']['folder'])
+    assert env.context.properties[sc_episode_return.INSIDE_PROPERTY] == '1'
+    assert worker.menu_origin is None
 
 
 @pytest.mark.parametrize('playing,expires', [(True, 90), (False, -1)])
@@ -750,16 +839,16 @@ def test_transient_failure_retries_same_folder_then_selects_episode(environment)
     env = environment
     worker = interrupted_session(env)
     worker.restore()
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = worker.state["checkpoint"]["folder"]
     env.context.items = []
     env.context.properties[env.module.RETRY_PROPERTY] = env.module.route_args(worker.state["checkpoint"]["folder"])["url"]
     worker.restore()
-    assert worker.pending and len(env.context.commands) == 1
+    assert worker.pending and len(env.context.commands) == 2
     assert len(env.context.notifications) == 1
     env.context.now += 14
     worker.restore()
-    assert len(env.context.commands) == 1
+    assert len(env.context.commands) == 2
     env.context.now += 1
     worker.restore()
     assert env.context.commands[-1] == "Container.Refresh"
@@ -773,7 +862,7 @@ def test_transient_retry_stops_for_playback_or_navigation(environment, playing, 
     env = environment
     worker = interrupted_session(env)
     worker.restore()
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = worker.state["checkpoint"]["folder"]
     env.context.properties[env.module.RETRY_PROPERTY] = env.module.route_args(worker.state["checkpoint"]["folder"])["url"]
     worker.restore()
@@ -783,7 +872,7 @@ def test_transient_retry_stops_for_playback_or_navigation(environment, playing, 
     env.context.now += 60
     worker.restore()
     assert not worker.pending
-    assert len(env.context.commands) == 1
+    assert len(env.context.commands) == 2
     assert env.module.RETRY_PROPERTY not in env.context.properties
 
 
@@ -791,7 +880,7 @@ def test_transient_retries_are_bounded_and_notify_once(environment):
     env = environment
     worker = interrupted_session(env)
     worker.restore()
-    env.context.window = 10025
+    finish_menu(env, worker)
     env.context.folder = worker.state["checkpoint"]["folder"]
     env.context.items = []
     for delay in worker.RETRY_DELAYS:
@@ -802,7 +891,7 @@ def test_transient_retries_are_bounded_and_notify_once(environment):
     env.context.properties[env.module.RETRY_PROPERTY] = env.module.route_args(worker.state["checkpoint"]["folder"])["url"]
     worker.restore()
     assert not worker.pending
-    assert len(env.context.commands) == 1 + len(worker.RETRY_DELAYS)
+    assert len(env.context.commands) == 2 + len(worker.RETRY_DELAYS)
     assert len(env.context.notifications) == 2
 
 

@@ -16,6 +16,7 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+SC_INTEGRATION_API = 1
 FOCUS_PROPERTY = "sc.profile.browse.focus"
 SEASON_ENTRY_PROPERTY = "sc.profile.browse.season_entry"
 SERIES = re.compile(r"^/FGet/(\d+)$")
