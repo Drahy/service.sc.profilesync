@@ -2,6 +2,7 @@
 
 ## Unreleased — Stream Cinema integration
 
+- **Skip marked intros without a click.** Stream Cinema gives Up Next the opening times of the selected episode, including the first episode of a season. When there is no next episode to announce, Stream Cinema can skip the marked intro itself. Missing opening times leave playback alone. This optional integration works with the original Up Next 1.7.0 package.
 - **Reduce loading between episodes.** With automatic stream selection and a healthy playback buffer, Stream Cinema can prepare the opening and index of the next Kra episode in memory. Up Next still controls when to switch. Cancelling leaves the episode unwatched, and a different source or a slow connection falls back to ordinary playback.
 - **Choose the right audio track when the catalogue is wrong.** Stream Cinema now checks the language tags in the playing file at the start of each film or episode, including Up Next. When the catalogue lists two Czech tracks and only one is tagged Czech in the file, the tagged track wins. Saved language preferences and manual audio changes still apply.
 - **Return to the latest episode after Up Next.** Refresh an old season link from actual playback times, save the episode time alongside its bookmark and correct an untouched startup selection after a late import. Keep manual navigation intact and read the video list on Kodi's GUI thread.

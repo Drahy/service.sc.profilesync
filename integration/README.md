@@ -114,7 +114,7 @@ This integration opens the last available shared Last seen season and selects it
 
 For 0.1.5, recopy the updated `sc_bridge.py` as `profile_sync.py`: repeated readers now share one independent merge snapshot for the same cached data object and reuse a Home-window handle. Revision checks still run on every read, so remote updates remain immediately visible. Loads and committed saves replace the snapshot; nested unsaved edits still merge with current remote data.
 
-Keep the locally patched Stream Cinema and helper on manual updates. Reapply these patches to a reviewed future build before enabling it. The current Up Next base is the official [v1.3.0 tag](https://github.com/im85288/service.upnext/tree/v1.3.0), commit `a7cadd1b0f706c41335323da30f2079e09d4f3a9`. Earlier Stop, Back, wake and credits fixes are already in that release and need no separate local copies. The companion patch also includes the maintainer's merged [file-handoff timing fix](https://github.com/im85288/service.upnext/pull/353) from upstream `2a5403c`, alongside the playback-controls contribution in PR #350. SC Profile Sync does not install or update Up Next.
+Keep the locally patched Stream Cinema and helper on manual updates. Reapply these patches to a reviewed future build before enabling it. Use the original [Up Next 1.7.0 release](https://github.com/im85288/service.upnext/releases/tag/v1.7.0) with the intro integration below. The older playback-controls patch targets [Up Next 1.3.0](https://github.com/im85288/service.upnext/tree/v1.3.0) only. It includes the maintainer's merged [file-handoff timing fix](https://github.com/im85288/service.upnext/pull/353) from upstream `2a5403c`, alongside the playback-controls contribution in PR #350. SC Profile Sync does not install or update Up Next.
 
 Manual update protection prevents unattended replacement, not a manual reinstall.
 Before updating either addon, back up its installed code and review the new
@@ -124,6 +124,25 @@ that a profile-sync update automatically reinstalls these integrations. Addon
 settings, account credentials and viewing databases are not part of code backups.
 
 The shared Up Next preferences retain compact mode (`simpleMode=0`), allow Back to hide the popup while playback continues (`stopAfterClose=false`), and disable early credits autoplay (`autoPlayCreditsTime=0`). Manual selection of the next episode remains available. Per-addon update policies stay local to each device.
+
+## Skip marked intros automatically
+
+Back up the installed Stream Cinema player. Apply
+`integration.patch_upnext_intros.transform_player` to its
+`resources/lib/services/player.py` on a reviewed 2.6.10.3+k19 install.
+Reload Kodi when idle. This optional patch is separate from the Profile
+Sync package and keeps the original Up Next files intact.
+
+On each device, keep Stream Cinema's skip button enabled. In Up Next,
+enable `enableSkipSegments` and `autoSkipIntro`. Leave `playFirstIntro`
+and `noteBeforeSkip` off for immediate skipping in every episode. Binge
+mode already enables automatic skipping and can hide these controls.
+
+Stream Cinema previously sent the credits offset alone. It now also sends
+the selected episode's valid opening range in `skip_segments`. Up Next
+handles that range once. If no next episode is available or the duration
+is still unknown when sending the notification, the player checks the
+opening locally during playback. Credits are never used as intro markers.
 
 ## Choose audio from file metadata
 
