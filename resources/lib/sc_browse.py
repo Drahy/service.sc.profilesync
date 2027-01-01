@@ -199,6 +199,15 @@ class LocalArtCache:
             self.connection = None
 
 
+def _duration(info):
+    """SCVideo needs the running time in seconds to expose its resume point."""
+    try:
+        value = float(info.get('duration'))
+        return int(value) if math.isfinite(value) and value >= 1 else 0
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return 0
+
+
 def remember_playback_metadata(source, target, storage_factory):
     """Keep a played title's public list metadata; never save stream data."""
     if (not isinstance(source, dict) or not isinstance(target, tuple) or len(target) != 2
@@ -213,9 +222,7 @@ def remember_playback_metadata(source, target, storage_factory):
     series = category.endswith('lasts')
     lang = source.get('i18n_info') or {}
     lang = lang if isinstance(lang, dict) else {}
-    translated = lang.get('cs') or lang.get('en') or {}
-    translated = translated if isinstance(translated, dict) else {}
-    name = (info.get('tvshowtitle') if series else translated.get('title') or info.get('title'))
+    name = info.get('tvshowtitle') if series else _movie_title(info, lang)
     if not isinstance(name, str) or not name.strip():
         return
     ident = str(ident)
@@ -227,15 +234,31 @@ def remember_playback_metadata(source, target, storage_factory):
     if ident not in titles:
         titles[ident] = name
         store['titles'] = titles
-    if ident not in details:
+    saved = details.get(ident)
+    if not isinstance(saved, dict) or not isinstance(saved.get('item'), dict):
         item = {'type': 'dir' if series else 'video', 'id': ident,
                 'url': ('/FGet/' if series else '/Play/') + ident, 'lid': category,
                 'info': {'title': name, 'mediatype': 'tvshow' if series else 'movie'}}
         for field in ('art', 'i18n_art', 'unique_ids'):
             if isinstance(source.get(field), dict):
                 item[field] = copy.deepcopy(source[field])
-        details[ident] = {'at': time.time(), 'item': item}
-        store['details'] = details
+        saved = {'at': time.time(), 'item': item}
+    else:
+        saved = copy.deepcopy(saved)
+    if not series and _duration(info):
+        saved['item'].setdefault('info', {})['duration'] = _duration(info)
+    # "at" dates cache creation, which can be much later than the viewing.
+    saved['visited'] = time.time()
+    details[ident] = saved
+    store['details'] = details
+
+
+def _movie_title(info, translations):
+    for language in ('cs', 'en', 'sk'):
+        values = translations.get(language)
+        if isinstance(values, dict) and isinstance(values.get('title'), str) and values['title'].strip():
+            return values['title']
+    return info.get('title') or info.get('originaltitle')
 
 
 def recover_cached_metadata(database, lists, titles, details):
@@ -262,19 +285,24 @@ def recover_cached_metadata(database, lists, titles, details):
                     info = source['info']
                     mediatype = info.get('mediatype')
                     for category, ids in wanted.items():
-                        if ident not in ids or ident in details.setdefault(category, {}):
+                        if ident not in ids:
                             continue
                         series = category.endswith('lasts')
                         if series and mediatype not in ('tvshow', 'season', 'episode'):
                             continue
                         if not series and mediatype not in ('movie', 'video'):
                             continue
+                        saved = details.setdefault(category, {}).get(ident)
+                        if isinstance(saved, dict) and isinstance(saved.get('item'), dict):
+                            cached_info = saved['item'].get('info')
+                            if (not series and isinstance(cached_info, dict)
+                                    and not _duration(cached_info) and _duration(info)):
+                                cached_info['duration'] = _duration(info)
+                            continue
                         localized = source.get('i18n_info') or {}
                         localized = localized if isinstance(localized, dict) else {}
-                        lang = localized.get('cs') or localized.get('en') or {}
-                        lang = lang if isinstance(lang, dict) else {}
                         name = (info.get('tvshowtitle') if series and mediatype != 'tvshow'
-                                else lang.get('title') or info.get('title') or info.get('tvshowtitle'))
+                                else _movie_title(info, localized) or info.get('tvshowtitle'))
                         known = titles.get(category, {}).get(ident)
                         if isinstance(known, str) and known.strip():
                             name = known
@@ -284,6 +312,8 @@ def recover_cached_metadata(database, lists, titles, details):
                         copied_info.pop('season', None)
                         copied_info.pop('episode', None)
                         copied_info.update(title=name, mediatype='tvshow' if series else 'movie')
+                        if not series and 'duration' in copied_info:
+                            copied_info['duration'] = _duration(info)
                         item = {'type': 'dir' if series else 'video', 'id': ident,
                                 'url': ('/FGet/' if series else '/Play/') + ident,
                                 'lid': category, 'info': copied_info}
@@ -438,34 +468,81 @@ def history_response(ids, load, list_id, title, next_title, page=0, size=20, tit
     }
 
 
-def combined_history_response(lists, load, read_item, title, next_title, page=0, size=20, titles=None, details=None, now=None,
+def _local_records():
+    """Consult the active Kodi profile once, without starting a sync or reading other profiles."""
+    try:
+        import xbmcvfs
+
+        path = xbmcvfs.translatePath('special://profile/addon_data/service.sc.profilesync/state.json')
+        with open(path, encoding='utf-8') as stream:
+            records = json.load(stream).get('records')
+        return records if isinstance(records, dict) else {}
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+        return {}
+
+
+def _record_time(record):
+    version = record.get('v') if isinstance(record, dict) else None
+    if isinstance(version, list) and version and type(version[0]) is int and 0 < version[0] < 10**15:
+        return version[0] / 1000
+    return 0
+
+
+def _visit_time(category, ident, data, saved, records):
+    """Use confirmed visits and matching progress, never a cache fill or a deletion."""
+    visited = saved.get('visited') if isinstance(saved, dict) else None
+    latest = visited if type(visited) in (float, int) and 0 < visited < 10**12 else 0
+    member = records.get('list|%s|%s' % (category, ident))
+    if isinstance(member, dict) and member.get('value') is True:
+        latest = max(latest, _record_time(member))
+        # Unfinished movies often have no last_played, even after syncing.
+        if not category.endswith('lasts'):
+            history = records.get('history|%s|-|-' % ident)
+            progress = history.get('value') if isinstance(history, dict) else None
+            position = progress.get('position') if isinstance(progress, dict) else None
+            if type(position) in (float, int) and position > 0 and position == data.get('watched'):
+                latest = max(latest, _record_time(history))
+    for name, value in data.items():
+        if name == 'last_played' or PLAYED_EPISODE.fullmatch(name):
+            try:
+                latest = max(latest, datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp())
+            except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+                pass
+    return latest
+
+
+def combined_history_response(lists, load, read_item, title, next_title, page=0, size=None, titles=None, details=None, now=None,
                               rate_state=None, local_only=False, local_art=None, webshare=None):
-    """Combine existing category lists without modifying their membership."""
+    """Show the whole offline home list. Keep explicit paging and legacy page links."""
     ranked = []
     seen = set()
+    records = _local_records() if local_only else {}
     for category, ids in lists:
+        names = (titles or {}).get(category, {})
+        metadata = (details or {}).get(category, {})
         for rank, raw in enumerate(ids):
             ident = str(raw)
             pair = (category, ident)
             if not ident.isdigit() or pair in seen:
                 continue
             seen.add(pair)
+            saved = metadata.get(ident)
+            if local_only and not (isinstance(saved, dict) and isinstance(saved.get('item'), dict)):
+                name = names.get(ident)
+                if not isinstance(name, str) or not name.strip():
+                    continue
             try:
                 data = read_item(ident) or {}
             except Exception:
                 data = {}
-            visits = []
-            for name, value in data.items():
-                if name == 'last_played' or PLAYED_EPISODE.fullmatch(name):
-                    try:
-                        visits.append(datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp())
-                    except (ValueError, TypeError, AttributeError, OverflowError, OSError):
-                        pass
-            ranked.append((max(visits, default=0), -rank, category, ident))
+            visit = _visit_time(category, ident, data if isinstance(data, dict) else {}, saved, records)
+            ranked.append((visit, -rank, category, ident))
     for ident, entry in (webshare or {}).items():
         ranked.append((entry['played'] / 1000, 0, 'webshare', ident))
     ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
     page = max(0, int(page))
+    if size is None:
+        size = max(1, len(ranked)) if local_only and not page else 20
     menu = []
     load = guarded_loader(load, rate_state=rate_state, now=now)
     for _, _, category, ident in ranked[page * size:(page + 1) * size]:

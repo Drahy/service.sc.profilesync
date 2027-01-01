@@ -35,7 +35,15 @@ These small patches apply to the reviewed local Stream Cinema integration; the o
   Apply `patch_history_offline.transform` to `resources/lib/streamcinema.py` and
   `patch_history_metadata.transform` to `resources/lib/services/player.py`.
   Last Seen then uses saved details, local catalogue responses and already cached
-  Kodi artwork without making catalogue or image requests. Titles and artwork stay on each device and locally cached images are copied to a persistent
+  Kodi artwork without making catalogue or image requests. The home shortcut
+  shows all locally named entries in one view. Individual categories keep
+  their existing pages. Confirmed visits, per-item list additions and matching
+  movie progress in the current profile's local sync state supplement playback
+  dates. The cache creation date never counts as a viewing. Movie details
+  retain their duration so Kodi can show the stored resume point. Updating
+  an existing offline installation only requires replacing
+  `resources/lib/common/resume_browse.py` with the current bridge.
+  Titles and artwork stay on each device and locally cached images are copied to a persistent
   artwork folder. Entries without a saved title remain in history but stay hidden
   until normal browsing or playback supplies their metadata. Opening a title still
   uses its normal catalogue route.
