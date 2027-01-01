@@ -18,6 +18,22 @@ reviewed implementation for use without a compatible package. Profile Sync
 never installs or rewrites those adapters. Other optional patches below retain
 their own installation steps.
 
+Version 0.1.13 uses the same adapters. The history module opens the active
+profile's local video and SC databases in read-only mode. Only a dated
+resume bookmark between ten seconds and 80% of the runtime qualifies.
+An undated episode must have matching saved progress within one second.
+A movie must lack progress and match the recorded duration within two
+seconds. Missing evidence, a newer episode or a clear takes precedence.
+
+For a one-time migration between a user's paired devices, the optional
+`bookmark-evidence.json` in the Profile Sync data directory accepts only
+verified hints for existing list members. Use the SC ID as the key and
+the episode, played time, position, total and version digest from
+`sc_bookmarks.resolve`. Keep the file local to that profile. Changing the
+corresponding shared list or history version invalidates the hint. Removing
+the file leaves local bookmark checks in place. The service never sends it
+to Kra.
+
 On automatic recovery the video window opens the Stream Cinema menu before
 the saved directory. A fresh entry reuses the existing menu. Back then reaches
 the menu once without replaying the initial redirect. A late sync can replace

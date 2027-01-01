@@ -100,7 +100,11 @@ def current_visit(show):
         from resources.lib.common.storage import Storage
         store = Storage('SCKODIItem-' + str(show))
         store.load(force=True)
-        return episode_visit(store.data)
+        when, latest = episode_visit(store.data)
+        proof = _bookmarks().get(str(show))
+        if proof and proof['episode'] and proof['played'] > when and proof['previous'] == latest:
+            return proof['played'], proof['episode']
+        return when, latest
     except Exception:
         return 0, None
 
@@ -331,6 +335,8 @@ def recover_cached_metadata(database, lists, titles, details):
 
 def prepare_local_history(lists, titles, details):
     """Read only local SC and Kodi caches when preparing a history directory."""
+    global _bookmark_cache
+    _bookmark_cache = None
     try:
         import xbmcaddon
         import xbmcvfs
@@ -482,6 +488,39 @@ def _local_records():
         return {}
 
 
+_bookmark_cache = None
+
+
+def _bookmarks(records=None):
+    """Share one read across a directory or a short burst of startup lookups."""
+    global _bookmark_cache
+    try:
+        import importlib.util
+        import xbmcvfs
+        from resources.lib.gui.item import get_history_item_name
+
+        if get_history_item_name('lasts') != 'lasts':
+            return {}
+        root = xbmcvfs.translatePath('special://profile/')
+        if _bookmark_cache and _bookmark_cache[0] == root and time.monotonic() < _bookmark_cache[1]:
+            return _bookmark_cache[2]
+        # Inside SC, "resources" belongs to the calling addon. Load only our
+        # sibling file, keeping older standalone adapters usable without it.
+        path = os.path.join(os.path.dirname(__file__), 'sc_bookmarks.py')
+        spec = importlib.util.spec_from_file_location('_profile_sync_sc_bookmarks', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        result = module.read_local(
+            xbmcvfs.translatePath('special://database/'),
+            os.path.join(root, 'addon_data', 'plugin.video.stream-cinema'),
+            os.path.join(root, 'addon_data', 'service.sc.profilesync'),
+            _local_records() if records is None else records, episode_visit)
+        _bookmark_cache = (root, time.monotonic() + 2, result)
+        return result
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, NameError, TypeError, SyntaxError):
+        return {}
+
+
 def _record_time(record):
     version = record.get('v') if isinstance(record, dict) else None
     if isinstance(version, list) and version and type(version[0]) is int and 0 < version[0] < 10**15:
@@ -518,6 +557,7 @@ def combined_history_response(lists, load, read_item, title, next_title, page=0,
     ranked = []
     seen = set()
     records = _local_records() if local_only else {}
+    bookmarks = _bookmarks(records) if local_only else {}
     for category, ids in lists:
         names = (titles or {}).get(category, {})
         metadata = (details or {}).get(category, {})
@@ -537,6 +577,9 @@ def combined_history_response(lists, load, read_item, title, next_title, page=0,
             except Exception:
                 data = {}
             visit = _visit_time(category, ident, data if isinstance(data, dict) else {}, saved, records)
+            proof = bookmarks.get(ident)
+            if proof and proof['category'] == category:
+                visit = max(visit, proof['played'])
             ranked.append((visit, -rank, category, ident))
     for ident, entry in (webshare or {}).items():
         ranked.append((entry['played'] / 1000, 0, 'webshare', ident))
@@ -563,13 +606,25 @@ def combined_history_response(lists, load, read_item, title, next_title, page=0,
 
 def last_seen_item(data, read_last):
     """Keep ordinary folders intact and never resolve a playable stream."""
-    if not isinstance(data, dict) or data.get("type") != "dir" or not isinstance(data.get("url"), str):
+    if not isinstance(data, dict) or not isinstance(data.get("url"), str):
+        return data
+    ident = str(data.get('id', ''))
+    proof = _bookmarks().get(ident) if ident.isdigit() else None
+    if proof and proof['category'] != data.get('lid'):
+        proof = None
+    if data.get('type') != 'dir':
+        info = data.get('info')
+        if (proof and not proof['episode'] and data.get('type') == 'video' and data['url'] == '/Play/' + ident
+                and abs(_duration(info) - proof['total']) <= 2 and not info.get('ResumeTime')):
+            return dict(data, info=dict(info, ResumeTime=proof['position'], TotalTime=proof['total']))
         return data
     parts = urlsplit(data.get("url", ""))
     match = SERIES.fullmatch(parts.path)
     if parts.scheme or parts.netloc or not match:
         return data
     last = read_last(match.group(1))
+    if proof and proof['episode'] and match.group(1) == ident and proof['previous'] == last:
+        last = proof['episode']
     position = LAST.fullmatch(last) if isinstance(last, str) else None
     if not position:
         return data

@@ -19,6 +19,8 @@ For live Stream Cinema cache refresh and exact Last seen season/episode navigati
 
 The optional SC integration selects the latest shared episode after startup, a fresh addon entry or wake. Back returns to the Stream Cinema menu after automatic recovery. Manual navigation still follows the folders you opened. Browsing menus preserves the episode checkpoint. From 0.1.12, install the [optional navigation and history adapters](integration/README.md#navigation-and-history-updates) once per compatible Stream Cinema installation. Subsequent Profile Sync packages supply those modules on restart. The service never writes into Stream Cinema.
 
+With these adapters, Last Seen can use the current profile's Kodi bookmarks to date an unfinished episode or supply a missing movie resume time. It checks the Stream Cinema ID and matches the episode checkpoint or movie duration. Completed items, removed entries and reset seasons stay cleared. The check runs locally when browsing or restoring a list and does not change saved progress or upload Kodi bookmarks.
+
 The optional integration also lets continuous playback through Up Next start an unfinished episode from the beginning after a five-second resume choice. Choose its saved time to resume, or cancel with Back/Stop. Manual playback keeps its existing behavior. This provider-side addition does not modify the official Up Next package.
 
 After installation from the repository, Kodi can discover future versions. Enable automatic updates for **SC Profile Sync** if desired. Keep separately patched SC/helper builds on manual updates until their integration has been reviewed. Installing only the standalone service ZIP does not register its update repository.

@@ -17,6 +17,10 @@
 - **Start sequential episodes from the beginning by default:** For episodes requested by Up Next, offer a saved resume time for five seconds before starting from the beginning, with full-width choices arranged vertically. Suppress duplicate requests for the same transition while preserving retries after cancellation or failure. Pause the deadline while navigating the choice and let Back, Stop or Cancel abandon playback. Preserve ordinary manual resume behavior and saved positions. Install the companion Stream Cinema integration separately; the official Up Next package remains unchanged.
 - **Use playback controls alongside Up Next:** Provide the optional playback-controls patch for Up Next 1.3.0 together with the maintainer's upstream file-handoff timing fix. Let initial OK/Select open the native OSD, use Up to return from Next/Close to playback-control focus, and restore the popup after Kodi hides it while controls are open, including when a dedicated OSD action is used with the option disabled. Preserve Stop/Back behavior and pause-aware automatic advancement. Enable the new local option explicitly on each device; the released SC Profile Sync package remains unchanged.
 
+## 0.1.13 — 2027-01-01
+
+- **Resume older series and movies from Last Seen.** When an episode has a saved time but no playback date, a matching Kodi bookmark can identify the last episode you started. For movies with a missing resume time, Last Seen checks the title ID and running time before offering a bookmark. Both the combined list and category lists respect saved progress, completed items, removals and season resets. This check is local and leaves your history unchanged. The optional 0.1.12 Stream Cinema adapters already support this update.
+
 ## 0.1.12 — 2027-01-01
 
 - **Return to Stream Cinema with Back.** After Kodi restores a list at startup, on wake or when reopening the addon, press Back once for the Stream Cinema menu. Manual season browsing, the selected episode and Webshare returns keep their existing behavior.
